@@ -1,0 +1,442 @@
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use crate::{
+    gitignore::{Gitignore, GitignoreBuilder, Match},
+    overrides::Override,
+};
+
+/// Immutable configuration shared across single-threaded and parallel walkers.
+#[derive(Clone, Debug)]
+pub(crate) struct WalkConfig {
+    pub(crate) hidden: bool,
+    pub(crate) parents: bool,
+    pub(crate) git_ignore: bool,
+    pub(crate) git_exclude: bool,
+    pub(crate) git_global: bool,
+    pub(crate) ignore: bool,
+    pub(crate) require_git: bool,
+    pub(crate) max_depth: Option<usize>,
+    pub(crate) follow_links: bool,
+    pub(crate) threads: usize,
+    pub(crate) custom_ignore_filenames: Vec<String>,
+    pub(crate) overrides: Override,
+    pub(crate) global_gitignore: Gitignore,
+}
+
+/// Presence flags discovered while reading a directory's entries, allowing us
+/// to skip opening non-existent ignore files.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DirFlags {
+    pub(crate) has_git: bool,
+    pub(crate) has_gitignore: bool,
+    pub(crate) has_ignore: bool,
+    pub(crate) has_custom: bool,
+}
+
+/// A persistent, thread-safe node in the hierarchical ignore matcher stack.
+///
+/// Directories without any ignore files reuse their parent's `Arc<MatcherNode>`
+/// directly without allocating or copying any `GlobSet`s.
+#[derive(Debug)]
+pub(crate) struct MatcherNode {
+    parent: Option<Arc<MatcherNode>>,
+    pub(crate) in_git_repo: bool,
+    git_root: Option<PathBuf>,
+    abs_cwd: Option<PathBuf>,
+    needs_abs: bool,
+    custom: Vec<Gitignore>,
+    dot_ignore: Option<Gitignore>,
+    gitignore: Option<Gitignore>,
+    git_exclude: Option<Gitignore>,
+}
+
+impl MatcherNode {
+    /// Initializes the matcher chain for a walk root by discovering parent
+    /// directories up to the enclosing git repository (if any).
+    pub(crate) fn for_root(root: &Path, cfg: &WalkConfig) -> Arc<MatcherNode> {
+        let is_relative = root.is_relative();
+        let abs_cwd = if is_relative {
+            env::current_dir().ok()
+        } else {
+            None
+        };
+        let abs_root: PathBuf = match &abs_cwd {
+            Some(cwd) => cwd.join(root),
+            None => root.to_path_buf(),
+        };
+
+        let root_has_git = root.join(".git").exists();
+        if root_has_git {
+            // `root` itself is a git repo root; do not search above it for
+            // `.gitignore` files. `extend_for_dir` will load `root`'s own
+            // `.gitignore`, `.ignore`, and `.git/info/exclude`.
+            return Arc::new(MatcherNode {
+                parent: None,
+                in_git_repo: true,
+                git_root: Some(root.to_path_buf()),
+                abs_cwd,
+                needs_abs: false,
+                custom: Vec::new(),
+                dot_ignore: None,
+                gitignore: None,
+                git_exclude: None,
+            });
+        }
+
+        if !cfg.parents {
+            return Arc::new(MatcherNode {
+                parent: None,
+                in_git_repo: false,
+                git_root: None,
+                abs_cwd,
+                needs_abs: false,
+                custom: Vec::new(),
+                dot_ignore: None,
+                gitignore: None,
+                git_exclude: None,
+            });
+        }
+
+        // Walk upward from `abs_root.parent()` to find an enclosing `.git`
+        // directory (or filesystem root).
+        let mut ancestors: Vec<PathBuf> = Vec::new();
+        let mut found_git_root: Option<PathBuf> = None;
+        for anc in abs_root.ancestors().skip(1) {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            ancestors.push(anc.to_path_buf());
+            if anc.join(".git").exists() {
+                found_git_root = Some(anc.to_path_buf());
+                break;
+            }
+        }
+
+        let in_git_repo = found_git_root.is_some();
+        let allow_git_files = in_git_repo || !cfg.require_git;
+
+        let mut current = Arc::new(MatcherNode {
+            parent: None,
+            in_git_repo,
+            git_root: found_git_root.clone(),
+            abs_cwd: abs_cwd.clone(),
+            needs_abs: false,
+            custom: Vec::new(),
+            dot_ignore: None,
+            gitignore: None,
+            git_exclude: None,
+        });
+
+        // Build nodes from outermost ancestor down to the closest parent of
+        // `root`.
+        let mut i = ancestors.len();
+        while i > 0 {
+            i -= 1;
+            let anc = &ancestors[i];
+            let is_git_root_dir = match &found_git_root {
+                Some(gr) => gr == anc,
+                None => false,
+            };
+
+            let custom = load_custom_ignores(anc, cfg);
+            let dot_ignore = if cfg.ignore {
+                load_ignore_file(anc, &anc.join(".ignore"))
+            } else {
+                None
+            };
+            let gitignore = if cfg.git_ignore && allow_git_files {
+                load_ignore_file(anc, &anc.join(".gitignore"))
+            } else {
+                None
+            };
+            let git_exclude = if cfg.git_exclude && is_git_root_dir {
+                load_git_exclude(anc)
+            } else {
+                None
+            };
+
+            if !custom.is_empty()
+                || dot_ignore.is_some()
+                || gitignore.is_some()
+                || git_exclude.is_some()
+            {
+                current = Arc::new(MatcherNode {
+                    parent: Some(current),
+                    in_git_repo,
+                    git_root: found_git_root.clone(),
+                    abs_cwd: abs_cwd.clone(),
+                    needs_abs: is_relative,
+                    custom,
+                    dot_ignore,
+                    gitignore,
+                    git_exclude,
+                });
+            }
+        }
+
+        current
+    }
+
+    /// Extends the matcher chain upon entering `dir` using the entry presence
+    /// flags observed during `read_dir(dir)`.
+    ///
+    /// If `dir` contains no ignore files and does not start a new git
+    /// repository, returns a cheap `Arc::clone` of `parent`.
+    pub(crate) fn extend_for_dir(
+        parent: &Arc<MatcherNode>,
+        dir: &Path,
+        flags: DirFlags,
+        cfg: &WalkConfig,
+    ) -> Arc<MatcherNode> {
+        let entering_git = flags.has_git;
+        let in_git_repo = parent.in_git_repo || entering_git;
+        let allow_git = in_git_repo || !cfg.require_git;
+
+        let need_custom = flags.has_custom && !cfg.custom_ignore_filenames.is_empty();
+        let need_ignore = flags.has_ignore && cfg.ignore;
+        let need_gitignore = flags.has_gitignore && cfg.git_ignore && allow_git;
+        let need_exclude = entering_git && cfg.git_exclude;
+
+        if !need_custom && !need_ignore && !need_gitignore && !need_exclude && !entering_git {
+            return Arc::clone(parent);
+        }
+
+        let custom = if need_custom {
+            load_custom_ignores(dir, cfg)
+        } else {
+            Vec::new()
+        };
+        let dot_ignore = if need_ignore {
+            load_ignore_file(dir, &dir.join(".ignore"))
+        } else {
+            None
+        };
+        let gitignore = if need_gitignore {
+            load_ignore_file(dir, &dir.join(".gitignore"))
+        } else {
+            None
+        };
+        let git_exclude = if need_exclude {
+            load_git_exclude(dir)
+        } else {
+            None
+        };
+
+        if custom.is_empty()
+            && dot_ignore.is_none()
+            && gitignore.is_none()
+            && git_exclude.is_none()
+            && in_git_repo == parent.in_git_repo
+        {
+            return Arc::clone(parent);
+        }
+
+        let git_root = if entering_git {
+            Some(dir.to_path_buf())
+        } else {
+            parent.git_root.clone()
+        };
+
+        Arc::new(MatcherNode {
+            parent: Some(Arc::clone(parent)),
+            in_git_repo,
+            git_root,
+            abs_cwd: parent.abs_cwd.clone(),
+            needs_abs: false,
+            custom,
+            dot_ignore,
+            gitignore,
+            git_exclude,
+        })
+    }
+
+    /// Returns `true` if the candidate entry should be excluded according to
+    /// overrides, hidden-file filtering, local/parent ignore files,
+    /// `.git/info/exclude`, and global gitignore rules.
+    pub(crate) fn is_ignored(
+        &self,
+        cfg: &WalkConfig,
+        path: &Path,
+        file_name: &OsStr,
+        is_dir: bool,
+        depth: usize,
+        walk_root: &Path,
+        buf: &mut Vec<usize>,
+    ) -> bool {
+        if depth == 0 {
+            return false;
+        }
+
+        // 1. Overrides (highest precedence)
+        if !cfg.overrides.is_empty() {
+            match cfg.overrides.matched_with_buf(path, is_dir, buf) {
+                Match::Whitelist(_) => return false,
+                Match::Ignore(_) => return true,
+                Match::None => {}
+            }
+        }
+
+        // 2. Hidden files/directories
+        if cfg.hidden && is_hidden(file_name) {
+            return true;
+        }
+
+        // 3. Directory-local and parent ignore chain (deepest wins)
+        let use_git = !cfg.require_git || self.in_git_repo;
+        let mut abs_path_cache: Option<PathBuf> = None;
+
+        let mut cur: Option<&MatcherNode> = Some(self);
+        while let Some(node) = cur {
+            let candidate: &Path = if node.needs_abs && path.is_relative() {
+                if abs_path_cache.is_none() {
+                    if let Some(cwd) = &node.abs_cwd {
+                        abs_path_cache = Some(cwd.join(path));
+                    }
+                }
+                match &abs_path_cache {
+                    Some(p) => p.as_path(),
+                    None => path,
+                }
+            } else {
+                path
+            };
+
+            // 3a. Custom ignore files (last-added has highest precedence)
+            let mut ci = node.custom.len();
+            while ci > 0 {
+                ci -= 1;
+                match node.custom[ci].matched_with_buf(candidate, is_dir, buf) {
+                    Match::Ignore(_) => return true,
+                    Match::Whitelist(_) => return false,
+                    Match::None => {}
+                }
+            }
+
+            // 3b. `.ignore` (overrides `.gitignore` in the same directory)
+            if cfg.ignore {
+                if let Some(di) = &node.dot_ignore {
+                    match di.matched_with_buf(candidate, is_dir, buf) {
+                        Match::Ignore(_) => return true,
+                        Match::Whitelist(_) => return false,
+                        Match::None => {}
+                    }
+                }
+            }
+
+            // 3c. `.gitignore`
+            if cfg.git_ignore && use_git {
+                if let Some(gi) = &node.gitignore {
+                    match gi.matched_with_buf(candidate, is_dir, buf) {
+                        Match::Ignore(_) => return true,
+                        Match::Whitelist(_) => return false,
+                        Match::None => {}
+                    }
+                }
+            }
+
+            // 3d. `.git/info/exclude` (lower precedence than `.gitignore`)
+            if cfg.git_exclude && use_git {
+                if let Some(ex) = &node.git_exclude {
+                    match ex.matched_with_buf(candidate, is_dir, buf) {
+                        Match::Ignore(_) => return true,
+                        Match::Whitelist(_) => return false,
+                        Match::None => {}
+                    }
+                }
+            }
+
+            cur = match &node.parent {
+                Some(p) => Some(p.as_ref()),
+                None => None,
+            };
+        }
+
+        // 4. Global gitignore (lowest precedence)
+        if cfg.git_global && use_git && !cfg.global_gitignore.is_empty() {
+            let rel: &Path = match &self.git_root {
+                Some(gr) => match path.strip_prefix(gr) {
+                    Ok(r) => r,
+                    Err(_) => match &abs_path_cache {
+                        Some(ap) => ap.strip_prefix(gr).unwrap_or(path),
+                        None => path.strip_prefix(walk_root).unwrap_or(path),
+                    },
+                },
+                None => path.strip_prefix(walk_root).unwrap_or(path),
+            };
+            if cfg
+                .global_gitignore
+                .matched_with_buf(rel, is_dir, buf)
+                .is_ignore()
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+/// Returns `true` if `file_name` begins with `.` (excluding `.` and `..`).
+#[inline]
+pub(crate) fn is_hidden(file_name: &OsStr) -> bool {
+    let b = file_name.as_encoded_bytes();
+    b.len() > 1 && b[0] == b'.' && b != b".."
+}
+
+fn load_ignore_file(root: &Path, file_path: &Path) -> Option<Gitignore> {
+    if !file_path.is_file() {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(root);
+    let _ = builder.add(file_path);
+    match builder.build() {
+        Ok(gi) if !gi.is_empty() => Some(gi),
+        _ => None,
+    }
+}
+
+fn load_custom_ignores(dir: &Path, cfg: &WalkConfig) -> Vec<Gitignore> {
+    let mut out = Vec::new();
+    for name in cfg.custom_ignore_filenames.iter() {
+        let p = dir.join(name.as_str());
+        if let Some(gi) = load_ignore_file(dir, p.as_path()) {
+            out.push(gi);
+        }
+    }
+    out
+}
+
+fn load_git_exclude(repo_root: &Path) -> Option<Gitignore> {
+    let dot_git = repo_root.join(".git");
+    let exclude_path = if dot_git.is_dir() {
+        dot_git.join("info").join("exclude")
+    } else if dot_git.is_file() {
+        // Git worktree or submodule pointer file: `gitdir: <path>`
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let mut gitdir: Option<PathBuf> = None;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("gitdir:") {
+                let raw = rest.trim();
+                let p = Path::new(raw);
+                gitdir = Some(if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    repo_root.join(p)
+                });
+                break;
+            }
+        }
+        gitdir?.join("info").join("exclude")
+    } else {
+        return None;
+    };
+
+    load_ignore_file(repo_root, exclude_path.as_path())
+}

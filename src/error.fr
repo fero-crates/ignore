@@ -1,0 +1,132 @@
+use std::{fmt, io, path::PathBuf};
+
+/// An error that can occur while parsing ignore files or walking directories.
+#[derive(Debug)]
+pub enum Error {
+    /// One or more non-fatal errors encountered while loading ignore files.
+    Partial(Vec<Error>),
+    /// An error associated with a specific 1-based line number in an ignore file.
+    WithLineNumber {
+        /// The 1-based line number where the error occurred.
+        line: usize,
+        /// The underlying error.
+        err: Box<Error>,
+    },
+    /// An error associated with a specific filesystem path.
+    WithPath {
+        /// The path where the error occurred.
+        path: PathBuf,
+        /// The underlying error.
+        err: Box<Error>,
+    },
+    /// An error associated with a specific traversal depth.
+    WithDepth {
+        /// The traversal depth where the error occurred.
+        depth: usize,
+        /// The underlying error.
+        err: Box<Error>,
+    },
+    /// A filesystem loop was detected while following symbolic links.
+    Loop {
+        /// The canonical ancestor directory already visited.
+        ancestor: PathBuf,
+        /// The child directory that resolved back to `ancestor`.
+        child: PathBuf,
+    },
+    /// An underlying I/O error.
+    Io(io::Error),
+    /// A glob pattern compilation error.
+    Glob(glob::Error),
+}
+
+impl Error {
+    /// Returns `true` if this error is a [`Error::Partial`] collection of
+    /// non-fatal errors.
+    pub fn is_partial(&self) -> bool {
+        matches!(self, Error::Partial(_))
+    }
+
+    /// Returns a reference to the underlying `io::Error`, if this error wraps
+    /// one.
+    pub fn io_error(&self) -> Option<&io::Error> {
+        match self {
+            Error::Io(e) => Some(e),
+            Error::WithLineNumber { err, .. }
+            | Error::WithPath { err, .. }
+            | Error::WithDepth { err, .. } => err.io_error(),
+            Error::Partial(_) | Error::Loop { .. } | Error::Glob(_) => None,
+        }
+    }
+
+    pub(crate) fn with_path(self, path: PathBuf) -> Error {
+        Error::WithPath {
+            path,
+            err: Box::new(self),
+        }
+    }
+
+    pub(crate) fn with_depth(self, depth: usize) -> Error {
+        Error::WithDepth {
+            depth,
+            err: Box::new(self),
+        }
+    }
+
+    pub(crate) fn with_line_number(self, line: usize) -> Error {
+        Error::WithLineNumber {
+            line,
+            err: Box::new(self),
+        }
+    }
+
+    pub(crate) fn from_io(err: io::Error) -> Error {
+        Error::Io(err)
+    }
+
+    pub(crate) fn from_glob(err: glob::Error) -> Error {
+        Error::Glob(err)
+    }
+
+    pub(crate) fn into_partial(mut errs: Vec<Error>) -> Option<Error> {
+        if errs.is_empty() {
+            None
+        } else if errs.len() == 1 {
+            errs.pop()
+        } else {
+            Some(Error::Partial(errs))
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Partial(errs) => {
+                let mut first = true;
+                for err in errs.iter() {
+                    if !first {
+                        f.write_str("\n")?;
+                    }
+                    first = false;
+                    fmt::Display::fmt(err, f)?;
+                }
+                Ok(())
+            }
+            Error::WithLineNumber { line, err } => write!(f, "line {}: {}", line, err),
+            Error::WithPath { path, err } => write!(f, "{}: {}", path.display(), err),
+            Error::WithDepth { depth, err } => write!(f, "depth {}: {}", depth, err),
+            Error::Loop { ancestor, child } => {
+                write!(
+                    f,
+                    "filesystem loop found: {} points to an ancestor {}",
+                    child.display(),
+                    ancestor.display()
+                )
+            }
+            Error::Io(err) => fmt::Display::fmt(err, f),
+            Error::Glob(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}

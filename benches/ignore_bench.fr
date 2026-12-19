@@ -1,0 +1,198 @@
+use std::{
+    bench::{Bencher, black_box},
+    env, fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use ignore::{WalkBuilder, WalkState, gitignore::GitignoreBuilder};
+
+static BENCH_DIR_ID: AtomicUsize = AtomicUsize::new(0);
+
+struct BenchTree {
+    root: PathBuf,
+}
+
+impl BenchTree {
+    /// Creates a realistic ~2,000-file repository tree with nested `.gitignore`
+    /// and `.ignore` rules across multiple packages and ignored build outputs.
+    fn create() -> BenchTree {
+        let id = BENCH_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let root = env::temp_dir().join(format!("fero_ignore_bench_{}_{}", pid, id));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".git")).unwrap();
+
+        fs::write(
+            root.join(".gitignore"),
+            "target/\ndist/\nnode_modules/\n*.log\n*.tmp\n*.o\n*.bak\n",
+        )
+        .unwrap();
+
+        // 20 packages x 10 submodules x 10 files = 2,000 files (+ ignored build trees)
+        for pkg in 0..20 {
+            let pkg_dir = root.join(format!("crates/pkg_{}", pkg));
+            fs::create_dir_all(&pkg_dir).unwrap();
+            if pkg % 4 == 0 {
+                fs::write(
+                    pkg_dir.join(".gitignore"),
+                    "*.gen.fr\n!important.log\nfixtures/cache/\n",
+                )
+                .unwrap();
+            }
+            if pkg % 5 == 0 {
+                fs::write(pkg_dir.join(".ignore"), "!keep.tmp\n").unwrap();
+            }
+
+            // Ignored target/ dir with artifacts that should be pruned early
+            let target_dir = pkg_dir.join("target/debug");
+            fs::create_dir_all(&target_dir).unwrap();
+            for a in 0..5 {
+                fs::write(target_dir.join(format!("artifact_{}.o", a)), "obj").unwrap();
+            }
+
+            for sub in 0..10 {
+                let sub_dir = pkg_dir.join(format!("src/mod_{}", sub));
+                fs::create_dir_all(&sub_dir).unwrap();
+                for f in 0..10 {
+                    let name = match f {
+                        0 => format!("item_{}.log", f),
+                        1 => format!("item_{}.tmp", f),
+                        2 if pkg % 4 == 0 => format!("item_{}.gen.fr", f),
+                        3 if pkg % 4 == 0 => String::from("important.log"),
+                        4 if pkg % 5 == 0 => String::from("keep.tmp"),
+                        _ => format!("file_{}.fr", f),
+                    };
+                    fs::write(sub_dir.join(name), "pub fn run() {}\n").unwrap();
+                }
+            }
+        }
+
+        BenchTree { root }
+    }
+
+    fn path(&self) -> &Path {
+        self.root.as_path()
+    }
+}
+
+impl Drop for BenchTree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[bench]
+fn walk_single_thread_2000_files(b: &mut Bencher) {
+    let tree = BenchTree::create();
+    let mut wb = WalkBuilder::new(tree.path());
+    wb.git_global(false);
+    b.iter(|| {
+        let mut count: usize = 0;
+        for res in wb.build() {
+            if let Ok(entry) = res {
+                black_box(entry.path());
+                count += 1;
+            }
+        }
+        black_box(count)
+    });
+}
+
+#[bench]
+fn walk_parallel_4_threads_2000_files(b: &mut Bencher) {
+    let tree = BenchTree::create();
+    let mut wb = WalkBuilder::new(tree.path());
+    wb.git_global(false).threads(4);
+    b.iter(|| {
+        let paths = wb.build_parallel().collect_paths();
+        black_box(paths.len())
+    });
+}
+
+#[bench]
+fn walk_parallel_auto_2000_files(b: &mut Bencher) {
+    let tree = BenchTree::create();
+    let mut wb = WalkBuilder::new(tree.path());
+    wb.git_global(false).threads(0);
+    b.iter(|| {
+        let total = AtomicUsize::new(0);
+        let total_ref = &total;
+        wb.build_parallel().run(|| {
+            let mut local: usize = 0;
+            move |res| {
+                if let Ok(entry) = res {
+                    black_box(entry.path());
+                    local += 1;
+                    if local == 64 {
+                        total_ref.fetch_add(local, Ordering::Relaxed);
+                        local = 0;
+                    }
+                }
+                WalkState::Continue
+            }
+        });
+        black_box(total.load(Ordering::Relaxed))
+    });
+}
+
+#[bench]
+fn gitignore_match_2000_paths(b: &mut Bencher) {
+    let mut builder = GitignoreBuilder::new(Path::new("/repo"));
+    let rules = [
+        "target/",
+        "dist/",
+        "build/",
+        "node_modules/",
+        "__pycache__/",
+        "*.log",
+        "!important.log",
+        "*.tmp",
+        "*.bak",
+        "*.swp",
+        "*.o",
+        "*.obj",
+        "*.a",
+        "*.so",
+        "*.dylib",
+        "*.dll",
+        "*.exe",
+        "*.pdb",
+        "/Cargo.lock",
+        "/fero.lock",
+        "docs/**/*.pdf",
+        "crates/*/gen/*.fr",
+        ".DS_Store",
+        "Thumbs.db",
+        ".env",
+        ".env.local",
+    ];
+    for &r in rules.iter() {
+        builder.add_line(None, r).unwrap();
+    }
+    let gi = builder.build().unwrap();
+
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(2_000);
+    let exts = ["fr", "rs", "toml", "md", "log", "tmp", "o", "json"];
+    for i in 0..2_000 {
+        let ext = exts[i % exts.len()];
+        let dir = if i % 11 == 0 {
+            "target/debug"
+        } else if i % 7 == 0 {
+            "crates/core/gen"
+        } else {
+            "crates/core/src"
+        };
+        paths.push(PathBuf::from(format!("/repo/{}/file_{}.{}", dir, i, ext)));
+    }
+
+    b.iter(|| {
+        let mut ignored: usize = 0;
+        for p in paths.iter() {
+            if gi.matched_path_or_any_parents(black_box(p.as_path()), false).is_ignore() {
+                ignored += 1;
+            }
+        }
+        black_box(ignored)
+    });
+}

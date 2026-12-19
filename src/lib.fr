@@ -1,0 +1,84 @@
+//! Fast, `.gitignore`-aware single-threaded and multi-threaded directory
+//! walking.
+//!
+//! `ignore` combines a standards-compliant `gitignore(5)` matcher (backed by
+//! `glob::GlobSet`) with both a lazy single-threaded iterator ([`Walk`]) and
+//! a low-contention parallel directory walker ([`WalkParallel`]).
+//!
+//! # Filter Precedence
+//!
+//! From highest to lowest precedence during directory traversal:
+//!
+//! 1. **Overrides** ([`WalkBuilder::overrides`], built with
+//!    [`OverrideBuilder`])
+//! 2. **Hidden files** ([`WalkBuilder::hidden`], enabled by default)
+//! 3. **Custom ignore files** ([`WalkBuilder::add_custom_ignore_filename`])
+//! 4. **`.ignore` files** ([`WalkBuilder::ignore`], overrides `.gitignore` in
+//!    the same directory)
+//! 5. **`.gitignore` files** ([`WalkBuilder::git_ignore`], from the deepest
+//!    directory up to the enclosing git repository root)
+//! 6. **`.git/info/exclude`** ([`WalkBuilder::git_exclude`])
+//! 7. **Global gitignore** ([`WalkBuilder::git_global`], via `dirs::config_dir`
+//!    or `$HOME/.gitignore_global`)
+//!
+//! # Examples
+//!
+//! Matching paths directly with [`gitignore::GitignoreBuilder`]:
+//!
+//! ```
+//! use std::path::Path;
+//!
+//! use ignore::gitignore::GitignoreBuilder;
+//!
+//! let mut builder = GitignoreBuilder::new(Path::new("/project"));
+//! builder.add_line(None, "*.log").unwrap();
+//! builder.add_line(None, "!keep.log").unwrap();
+//! builder.add_line(None, "target/").unwrap();
+//! let gi = builder.build().unwrap();
+//!
+//! assert!(gi.matched(Path::new("/project/debug.log"), false).is_ignore());
+//! assert!(gi.matched(Path::new("/project/keep.log"), false).is_whitelist());
+//! assert!(gi.matched(Path::new("/project/target"), true).is_ignore());
+//! assert!(gi.matched(Path::new("/project/target"), false).is_none());
+//! ```
+//!
+//! Walking a directory tree with [`WalkBuilder`]:
+//!
+//! ```no_run
+//! use std::path::Path;
+//!
+//! use ignore::{WalkBuilder, WalkState};
+//!
+//! // Single-threaded walk
+//! for result in WalkBuilder::new(Path::new(".")).build() {
+//!     if let Ok(entry) = result {
+//!         let _ = entry.path();
+//!     }
+//! }
+//!
+//! // Parallel walk with early termination
+//! WalkBuilder::new(Path::new("."))
+//!     .threads(4)
+//!     .build_parallel()
+//!     .visit(|result| {
+//!         if let Ok(entry) = result {
+//!             if entry.file_name() == "fero.toml" {
+//!                 return WalkState::Quit;
+//!             }
+//!         }
+//!         WalkState::Continue
+//!     });
+//! ```
+
+mod error;
+pub mod gitignore;
+mod matcher;
+pub mod overrides;
+mod walk;
+
+pub use crate::{
+    error::Error,
+    gitignore::Match,
+    overrides::{Override, OverrideBuilder},
+    walk::{DirEntry, Walk, WalkBuilder, WalkParallel, WalkState},
+};

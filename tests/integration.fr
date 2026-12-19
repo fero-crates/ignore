@@ -1,0 +1,765 @@
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use ignore::{
+    Error, Match, OverrideBuilder, WalkBuilder, WalkState,
+    gitignore::{Gitignore, GitignoreBuilder},
+};
+
+static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> TempDir {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = env::temp_dir().join(format!("fero_ignore_{}_{}_{}", prefix, pid, id));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        TempDir { path }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+
+    fn write(&self, rel: &str, contents: &str) {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(full, contents).unwrap();
+    }
+
+    fn mkdir(&self, rel: &str) {
+        fs::create_dir_all(self.path.join(rel)).unwrap();
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn collect_rel_walk(builder: &WalkBuilder, root: &Path) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for res in builder.build() {
+        let dent = res.unwrap();
+        let rel = dent.path().strip_prefix(root).unwrap();
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        set.insert(norm);
+    }
+    set
+}
+
+fn collect_rel_parallel(builder: &WalkBuilder, root: &Path) -> BTreeSet<String> {
+    let paths = builder.build_parallel().collect_paths();
+    let mut set = BTreeSet::new();
+    for p in paths {
+        let rel = p.strip_prefix(root).unwrap();
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        set.insert(norm);
+    }
+    set
+}
+
+// ============================================================================
+// Gitignore rule engine tests
+// ============================================================================
+
+#[test]
+fn gitignore_comments_blanks_and_escapes() {
+    let mut b = GitignoreBuilder::new(Path::new("/repo"));
+    let err = b.add_str(
+        None,
+        "\u{FEFF}# leading comment\r\n\n   \r\n\\#hashfile\n\\!bangfile\n!\\!bangfile\nfoo   \nbar\\ \nbaz\\  \nqux\\\\ \n",
+    );
+    assert!(err.is_none());
+    let gi = b.build().unwrap();
+
+    // Comments and blanks skipped; 6 rules remain:
+    // 0: \#hashfile, 1: \!bangfile, 2: !\!bangfile, 3: foo, 4: bar\ , 5: baz\ , 6: qux\\
+    assert_eq!(gi.len(), 7);
+    assert_eq!(gi.num_ignores(), 6);
+    assert_eq!(gi.num_whitelists(), 1);
+
+    assert!(gi.matched(Path::new("/repo/#hashfile"), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/sub/#hashfile"), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/# leading comment"), false).is_none());
+
+    // `!bangfile` matched rule 1 (ignore) then rule 2 (whitelist) -> whitelist
+    assert_eq!(
+        gi.matched(Path::new("/repo/!bangfile"), false),
+        Match::Whitelist(2)
+    );
+    assert_eq!(gi.rule(2).unwrap().original(), "!\\!bangfile");
+    assert!(gi.rule(2).unwrap().is_whitelist());
+
+    // Trailing space stripping & escaping
+    assert!(gi.matched(Path::new("/repo/foo"), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/foo   "), false).is_none());
+    assert!(gi.matched(Path::new("/repo/bar "), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/bar"), false).is_none());
+    assert!(gi.matched(Path::new("/repo/baz "), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/baz  "), false).is_none());
+    // `qux\\ ` has an escaped backslash followed by an unescaped space, so the
+    // trailing space is stripped (does not match `qux ` or `qux/ `).
+    assert!(gi.matched(Path::new("/repo/qux "), false).is_none());
+    assert!(gi.matched(Path::new("/repo/qux/ "), false).is_none());
+}
+
+#[test]
+fn gitignore_anchoring_and_dir_only() {
+    let mut b = GitignoreBuilder::new(Path::new("/repo"));
+    b.add_line(None, "/root_only.txt").unwrap();
+    b.add_line(None, "a/b.txt").unwrap();
+    b.add_line(None, "anywhere.txt").unwrap();
+    b.add_line(None, "build/").unwrap();
+    b.add_line(None, "/dist/").unwrap();
+    b.add_line(None, "docs/**/*.pdf").unwrap();
+    let gi = b.build().unwrap();
+
+    // Leading slash anchors to root
+    assert!(gi.matched(Path::new("/repo/root_only.txt"), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/sub/root_only.txt"), false).is_none());
+
+    // Internal slash anchors to root
+    assert!(gi.matched(Path::new("/repo/a/b.txt"), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/x/a/b.txt"), false).is_none());
+
+    // No slash matches at any depth
+    assert!(gi.matched(Path::new("/repo/anywhere.txt"), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/x/y/anywhere.txt"), false).is_ignore());
+
+    // Trailing slash only -> unanchored, dir-only
+    assert!(gi.matched(Path::new("/repo/build"), true).is_ignore());
+    assert!(gi.matched(Path::new("/repo/build"), false).is_none());
+    assert!(gi.matched(Path::new("/repo/sub/build"), true).is_ignore());
+    assert!(gi.matched(Path::new("/repo/sub/build"), false).is_none());
+
+    // Leading + trailing slash -> anchored, dir-only
+    assert!(gi.matched(Path::new("/repo/dist"), true).is_ignore());
+    assert!(gi.matched(Path::new("/repo/dist"), false).is_none());
+    assert!(gi.matched(Path::new("/repo/sub/dist"), true).is_none());
+
+    // Double-star pattern
+    assert!(gi.matched(Path::new("/repo/docs/guide.pdf"), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/docs/a/b/guide.pdf"), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/other/guide.pdf"), false).is_none());
+
+    // Paths outside root do not match
+    assert!(gi.matched(Path::new("/other/anywhere.txt"), false).is_none());
+}
+
+#[test]
+fn gitignore_negation_and_parent_exclusion_rule() {
+    let mut b = GitignoreBuilder::new(Path::new("/repo"));
+    b.add_line(None, "*.log").unwrap();
+    b.add_line(None, "!important.log").unwrap();
+    b.add_line(None, "excluded_dir/").unwrap();
+    b.add_line(None, "!excluded_dir/keep.txt").unwrap();
+    b.add_line(None, "partial_dir/*").unwrap();
+    b.add_line(None, "!partial_dir/keep.txt").unwrap();
+    let gi = b.build().unwrap();
+
+    // Standard negation re-includes file
+    assert!(gi.matched_path_or_any_parents(Path::new("/repo/app.log"), false).is_ignore());
+    assert!(
+        gi.matched_path_or_any_parents(Path::new("/repo/sub/important.log"), false)
+            .is_whitelist()
+    );
+
+    // Cannot re-include a file inside an excluded parent directory
+    assert!(
+        gi.matched_path_or_any_parents(Path::new("/repo/excluded_dir/keep.txt"), false)
+            .is_ignore()
+    );
+
+    // CAN re-include a file when only children (`partial_dir/*`) were ignored
+    assert!(
+        gi.matched_path_or_any_parents(Path::new("/repo/partial_dir/drop.txt"), false)
+            .is_ignore()
+    );
+    assert!(
+        gi.matched_path_or_any_parents(Path::new("/repo/partial_dir/keep.txt"), false)
+            .is_whitelist()
+    );
+}
+
+#[test]
+fn gitignore_whitelist_all_then_unignore_tree() {
+    let mut b = GitignoreBuilder::new(Path::new("/repo"));
+    b.add_line(None, "*").unwrap();
+    b.add_line(None, "!src/").unwrap();
+    b.add_line(None, "!src/main.fr").unwrap();
+    let gi = b.build().unwrap();
+
+    assert!(gi.matched_path_or_any_parents(Path::new("/repo/README.md"), false).is_ignore());
+    assert!(gi.matched_path_or_any_parents(Path::new("/repo/src"), true).is_whitelist());
+    assert!(
+        gi.matched_path_or_any_parents(Path::new("/repo/src/main.fr"), false)
+            .is_whitelist()
+    );
+    assert!(
+        gi.matched_path_or_any_parents(Path::new("/repo/src/other.fr"), false)
+            .is_ignore()
+    );
+}
+
+#[test]
+fn gitignore_braces_are_literal_and_windows_separators_normalized() {
+    let mut b = GitignoreBuilder::new(Path::new("/repo"));
+    b.add_line(None, "{a,b}.txt").unwrap();
+    b.add_line(None, "src/*.tmp").unwrap();
+    let gi = b.build().unwrap();
+
+    assert!(gi.matched(Path::new("/repo/{a,b}.txt"), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/a.txt"), false).is_none());
+    assert!(gi.matched(Path::new("/repo/b.txt"), false).is_none());
+    assert!(gi.matched(Path::new("src\\foo.tmp"), false).is_ignore());
+}
+
+#[test]
+fn gitignore_case_insensitive_and_partial_errors() {
+    let mut b = GitignoreBuilder::new(Path::new("/repo"));
+    b.case_insensitive(true);
+    let err = b.add_str(Some(PathBuf::from(".gitignore")), "*.LOG\n[unclosed\ntarget/\n");
+    assert!(err.is_some());
+    let gi = b.build().unwrap();
+    assert_eq!(gi.len(), 2);
+    assert!(gi.matched(Path::new("/repo/App.log"), false).is_ignore());
+    assert!(gi.matched(Path::new("/repo/TARGET"), true).is_ignore());
+}
+
+#[test]
+fn match_enum_helpers() {
+    assert!(Match::None.is_none());
+    assert!(!Match::None.is_ignore());
+    assert!(!Match::None.is_whitelist());
+    assert_eq!(Match::None.index(), None);
+    assert_eq!(Match::None.invert(), Match::None);
+    assert_eq!(Match::None.or_else(|| Match::Ignore(3)), Match::Ignore(3));
+
+    assert!(Match::Ignore(2).is_ignore());
+    assert_eq!(Match::Ignore(2).index(), Some(2));
+    assert_eq!(Match::Ignore(2).invert(), Match::Whitelist(2));
+    assert_eq!(Match::Ignore(2).or_else(|| Match::Whitelist(9)), Match::Ignore(2));
+
+    assert!(Match::Whitelist(5).is_whitelist());
+    assert_eq!(Match::Whitelist(5).index(), Some(5));
+    assert_eq!(Match::Whitelist(5).invert(), Match::Ignore(5));
+}
+
+// ============================================================================
+// Overrides tests
+// ============================================================================
+
+#[test]
+fn overrides_include_exclude_and_braces() {
+    let mut ob = OverrideBuilder::new(Path::new("/repo"));
+    ob.add("*.{fr,rs}").unwrap();
+    ob.add("!generated.fr").unwrap();
+    ob.add("!vendor/").unwrap();
+    let ov = ob.build().unwrap();
+
+    assert_eq!(ov.len(), 3);
+    assert_eq!(ov.num_whitelists(), 1);
+    assert_eq!(ov.num_ignores(), 2);
+
+    assert!(ov.matched(Path::new("/repo/src/lib.fr"), false).is_whitelist());
+    assert!(ov.matched(Path::new("/repo/src/lib.rs"), false).is_whitelist());
+    assert!(ov.matched(Path::new("/repo/src/generated.fr"), false).is_ignore());
+    assert!(ov.matched(Path::new("/repo/README.md"), false).is_ignore());
+    assert!(ov.matched(Path::new("/repo/src"), true).is_none());
+    assert!(ov.matched(Path::new("/repo/vendor"), true).is_ignore());
+    assert!(
+        ov.matched_path_or_any_parents(Path::new("/repo/vendor/lib.fr"), false)
+            .is_ignore()
+    );
+}
+
+// ============================================================================
+// Walker integration tests
+// ============================================================================
+
+#[test]
+fn walk_respects_gitignore_nested_override_and_parent_dir_exclusion() {
+    let tmp = TempDir::new("nested_gi");
+    tmp.mkdir(".git");
+    tmp.write(".gitignore", "*.log\n/root_only.txt\nbuild/\n!build/nope.txt\n");
+    tmp.write("sub/.gitignore", "!special.log\n*.bak\n");
+
+    tmp.write("keep.txt", "ok");
+    tmp.write("drop.log", "no");
+    tmp.write("root_only.txt", "no");
+    tmp.write("build/nope.txt", "no");
+    tmp.write("sub/root_only.txt", "ok");
+    tmp.write("sub/other.log", "no");
+    tmp.write("sub/special.log", "ok");
+    tmp.write("sub/old.bak", "no");
+    tmp.write("sub/code.fr", "ok");
+
+    let mut wb = WalkBuilder::new(tmp.path());
+    wb.git_global(false);
+    let got = collect_rel_walk(&wb, tmp.path());
+
+    let expected: BTreeSet<String> = [
+        "",
+        "keep.txt",
+        "sub",
+        "sub/root_only.txt",
+        "sub/special.log",
+        "sub/code.fr",
+    ]
+    .iter()
+    .map(|s| String::from(*s))
+    .collect();
+
+    assert_eq!(got, expected);
+    assert_eq!(collect_rel_parallel(&wb, tmp.path()), expected);
+}
+
+#[test]
+fn walk_respects_parent_gitignore_and_git_info_exclude() {
+    let tmp = TempDir::new("parent_and_exclude");
+    tmp.mkdir(".git/info");
+    tmp.write(".git/info/exclude", "*.secret\n*.excluded\n");
+    tmp.write(".gitignore", "*.parent_ign\n!override_exclude.excluded\n");
+
+    tmp.write("sub/deep/keep.fr", "ok");
+    tmp.write("sub/deep/a.secret", "no");
+    tmp.write("sub/deep/b.excluded", "no");
+    tmp.write("sub/deep/override_exclude.excluded", "ok");
+    tmp.write("sub/deep/c.parent_ign", "no");
+
+    // Walk starting at `sub/deep` — must discover parent `.gitignore` and
+    // `.git/info/exclude` up at the repo root!
+    let deep = tmp.path().join("sub").join("deep");
+    let mut wb = WalkBuilder::new(&deep);
+    wb.git_global(false);
+
+    let got = collect_rel_walk(&wb, &deep);
+    let expected: BTreeSet<String> = ["", "keep.fr", "override_exclude.excluded"]
+        .iter()
+        .map(|s| String::from(*s))
+        .collect();
+    assert_eq!(got, expected);
+    assert_eq!(collect_rel_parallel(&wb, &deep), expected);
+
+    // Disabling git_exclude lets `a.secret` and `b.excluded` through.
+    wb.git_exclude(false);
+    let got_no_excl = collect_rel_walk(&wb, &deep);
+    assert!(got_no_excl.contains("a.secret"));
+    assert!(got_no_excl.contains("b.excluded"));
+    assert!(!got_no_excl.contains("c.parent_ign"));
+}
+
+#[test]
+fn walk_dot_ignore_and_custom_ignore_override_gitignore() {
+    let tmp = TempDir::new("dot_ignore");
+    tmp.mkdir(".git");
+    tmp.write(".gitignore", "*.gen\n!must_ignore.txt\n");
+    tmp.write(".ignore", "!keep.gen\nmust_ignore.txt\n*.custom_test\n");
+    tmp.write(".myignore", "!allowed.custom_test\n");
+
+    tmp.write("drop.gen", "no");
+    tmp.write("keep.gen", "ok");
+    tmp.write("must_ignore.txt", "no");
+    tmp.write("blocked.custom_test", "no");
+    tmp.write("allowed.custom_test", "ok");
+    tmp.write("normal.fr", "ok");
+
+    let mut wb = WalkBuilder::new(tmp.path());
+    wb.git_global(false).add_custom_ignore_filename(".myignore");
+
+    let got = collect_rel_walk(&wb, tmp.path());
+    let expected: BTreeSet<String> = ["", "keep.gen", "allowed.custom_test", "normal.fr"]
+        .iter()
+        .map(|s| String::from(*s))
+        .collect();
+
+    assert_eq!(got, expected);
+    assert_eq!(collect_rel_parallel(&wb, tmp.path()), expected);
+}
+
+#[test]
+fn walk_hidden_files_and_require_git() {
+    let tmp = TempDir::new("hidden_req_git");
+    // No `.git` directory!
+    tmp.write(".gitignore", "*.log\n");
+    tmp.write(".ignore", "*.ign\n");
+    tmp.write(".hidden_file", "hidden");
+    tmp.write(".hidden_dir/inside.txt", "hidden");
+    tmp.write("app.log", "log");
+    tmp.write("app.ign", "ign");
+    tmp.write("visible.txt", "ok");
+
+    // Default: `require_git(true)` and `hidden(true)` -> `.gitignore` NOT applied,
+    // `.ignore` IS applied, hidden files skipped.
+    let mut wb = WalkBuilder::new(tmp.path());
+    wb.git_global(false).parents(false);
+    let got_default = collect_rel_walk(&wb, tmp.path());
+    let expected_default: BTreeSet<String> = ["", "app.log", "visible.txt"]
+        .iter()
+        .map(|s| String::from(*s))
+        .collect();
+    assert_eq!(got_default, expected_default);
+
+    // `require_git(false)` -> `.gitignore` IS applied even without `.git`!
+    wb.require_git(false);
+    let got_no_req = collect_rel_walk(&wb, tmp.path());
+    let expected_no_req: BTreeSet<String> = ["", "visible.txt"]
+        .iter()
+        .map(|s| String::from(*s))
+        .collect();
+    assert_eq!(got_no_req, expected_no_req);
+
+    // `hidden(false)` -> dot-files and dot-directories included!
+    wb.hidden(false);
+    let got_hidden = collect_rel_walk(&wb, tmp.path());
+    assert!(got_hidden.contains(".hidden_file"));
+    assert!(got_hidden.contains(".hidden_dir"));
+    assert!(got_hidden.contains(".hidden_dir/inside.txt"));
+    assert!(got_hidden.contains(".gitignore"));
+    assert!(!got_hidden.contains("app.log"));
+    assert!(!got_hidden.contains("app.ign"));
+}
+
+#[test]
+fn walk_max_depth_and_dir_entry_accessors() {
+    let tmp = TempDir::new("max_depth");
+    tmp.write("top.txt", "hello");
+    tmp.write("a/mid.txt", "world");
+    tmp.write("a/b/deep.txt", "!");
+
+    let mut wb = WalkBuilder::new(tmp.path());
+    wb.git_global(false).parents(false);
+
+    // max_depth(0): only root
+    wb.max_depth(Some(0));
+    let d0 = collect_rel_walk(&wb, tmp.path());
+    assert_eq!(d0.len(), 1);
+    assert!(d0.contains(""));
+    assert_eq!(collect_rel_parallel(&wb, tmp.path()), d0);
+
+    // max_depth(1): root + direct children
+    wb.max_depth(Some(1));
+    let d1 = collect_rel_walk(&wb, tmp.path());
+    let expected_d1: BTreeSet<String> = ["", "top.txt", "a"]
+        .iter()
+        .map(|s| String::from(*s))
+        .collect();
+    assert_eq!(d1, expected_d1);
+    assert_eq!(collect_rel_parallel(&wb, tmp.path()), expected_d1);
+
+    // max_depth(2): root + depth 1 + depth 2
+    wb.max_depth(Some(2));
+    let d2 = collect_rel_walk(&wb, tmp.path());
+    let expected_d2: BTreeSet<String> = ["", "top.txt", "a", "a/mid.txt", "a/b"]
+        .iter()
+        .map(|s| String::from(*s))
+        .collect();
+    assert_eq!(d2, expected_d2);
+    assert_eq!(collect_rel_parallel(&wb, tmp.path()), expected_d2);
+
+    // Verify DirEntry methods
+    for res in wb.build() {
+        let dent = res.unwrap();
+        let meta = dent.metadata().unwrap();
+        let ft = dent.file_type().unwrap();
+        assert_eq!(ft.is_dir(), meta.is_dir());
+        assert_eq!(ft.is_file(), meta.is_file());
+        if dent.file_name() == "top.txt" {
+            assert_eq!(dent.depth(), 1);
+            assert!(ft.is_file());
+            assert_eq!(meta.len(), 5);
+        }
+    }
+}
+
+#[test]
+fn walk_overrides_take_precedence_over_gitignore_and_hidden() {
+    let tmp = TempDir::new("walk_overrides");
+    tmp.mkdir(".git");
+    tmp.write(".gitignore", "*.log\n");
+    tmp.write(".env", "SECRET=1");
+    tmp.write("app.log", "log");
+    tmp.write("src/main.fr", "fn main() {}");
+    tmp.write("src/notes.md", "hi");
+
+    let mut ob = OverrideBuilder::new(tmp.path());
+    ob.add("*.fr").unwrap();
+    ob.add(".env").unwrap();
+    let ov = ob.build().unwrap();
+
+    let mut wb = WalkBuilder::new(tmp.path());
+    wb.git_global(false).overrides(ov);
+
+    let got = collect_rel_walk(&wb, tmp.path());
+    let expected: BTreeSet<String> = ["", ".env", "src", "src/main.fr"]
+        .iter()
+        .map(|s| String::from(*s))
+        .collect();
+    assert_eq!(got, expected);
+    assert_eq!(collect_rel_parallel(&wb, tmp.path()), expected);
+}
+
+#[test]
+fn single_thread_and_parallel_walk_exact_set_equivalence() {
+    let tmp = TempDir::new("equiv");
+    tmp.mkdir(".git");
+    tmp.write(".gitignore", "*.tmp\n*.log\nignored_dir/\n");
+    tmp.write("pkg_2/.gitignore", "!keep.log\n*.gen\n");
+    tmp.write("pkg_3/.ignore", "!override.tmp\n");
+
+    for d in 0..8 {
+        let dir = format!("pkg_{}", d);
+        for sub in 0..4 {
+            let subdir = format!("{}/mod_{}", dir, sub);
+            for f in 0..8 {
+                tmp.write(&format!("{}/file_{}.fr", subdir, f), "fn f() {}");
+            }
+            tmp.write(&format!("{}/junk.tmp", subdir), "x");
+            tmp.write(&format!("{}/junk.log", subdir), "x");
+            tmp.write(&format!("{}/keep.log", subdir), "x");
+            tmp.write(&format!("{}/override.tmp", subdir), "x");
+            tmp.write(&format!("{}/out.gen", subdir), "x");
+        }
+        tmp.write(&format!("{}/ignored_dir/deep.fr", dir), "x");
+    }
+
+    let mut wb = WalkBuilder::new(tmp.path());
+    wb.git_global(false);
+    let single = collect_rel_walk(&wb, tmp.path());
+    assert!(single.len() > 250);
+
+    // threads = 1
+    wb.threads(1);
+    let par1 = collect_rel_parallel(&wb, tmp.path());
+    assert_eq!(single, par1);
+
+    // threads = 4
+    wb.threads(4);
+    let par4 = collect_rel_parallel(&wb, tmp.path());
+    assert_eq!(single, par4);
+
+    // threads = 0 (auto)
+    wb.threads(0);
+    let par_auto = collect_rel_parallel(&wb, tmp.path());
+    assert_eq!(single, par_auto);
+
+    // Also verify `visit` matches exact same set
+    let visited: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    wb.threads(4).build_parallel().visit(|res| {
+        let dent = res.unwrap();
+        let rel = dent.path().strip_prefix(tmp.path()).unwrap();
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        visited.lock().unwrap().insert(norm);
+        WalkState::Continue
+    });
+    assert_eq!(visited.into_inner().unwrap(), single);
+}
+
+#[test]
+fn walk_parallel_skip_and_quit() {
+    let tmp = TempDir::new("skip_quit");
+    for d in 0..6 {
+        for f in 0..10 {
+            tmp.write(&format!("dir_{}/file_{}.fr", d, f), "data");
+        }
+    }
+    tmp.write("skip_me/a/b/c.fr", "should not visit");
+
+    let mut wb = WalkBuilder::new(tmp.path());
+    wb.git_global(false).parents(false).threads(4);
+
+    // Test WalkState::Skip
+    let seen: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    wb.build_parallel().visit(|res| {
+        let dent = res.unwrap();
+        let rel = dent
+            .path()
+            .strip_prefix(tmp.path())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let should_skip = dent.file_name() == "skip_me";
+        seen.lock().unwrap().insert(rel);
+        if should_skip {
+            WalkState::Skip
+        } else {
+            WalkState::Continue
+        }
+    });
+    let seen_set = seen.into_inner().unwrap();
+    assert!(seen_set.contains("skip_me"));
+    assert!(!seen_set.contains("skip_me/a"));
+    assert!(!seen_set.contains("skip_me/a/b/c.fr"));
+    assert!(seen_set.contains("dir_0/file_0.fr"));
+    assert!(seen_set.contains("dir_5/file_9.fr"));
+
+    // Test WalkState::Quit repeatedly across 4 threads to verify clean,
+    // deadlock-free early termination.
+    for _ in 0..5 {
+        let count = AtomicUsize::new(0);
+        wb.build_parallel().visit(|res| {
+            if res.is_ok() {
+                let prev = count.fetch_add(1, Ordering::Relaxed);
+                if prev >= 5 {
+                    return WalkState::Quit;
+                }
+            }
+            WalkState::Continue
+        });
+        let total = count.load(Ordering::Relaxed);
+        assert!(total >= 6);
+        assert!(total < 60, "expected early quit, visited {} entries", total);
+    }
+}
+
+#[test]
+fn walk_multiple_roots_and_missing_root_error() {
+    let tmp = TempDir::new("multi_root");
+    tmp.write("r1/a.fr", "a");
+    tmp.write("r2/b.fr", "b");
+
+    let mut wb = WalkBuilder::new(tmp.path().join("r1"));
+    wb.add(tmp.path().join("r2"))
+        .add(tmp.path().join("does_not_exist"))
+        .git_global(false)
+        .parents(false);
+
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for res in wb.build() {
+        match res {
+            Ok(_) => ok_count += 1,
+            Err(e) => {
+                assert!(e.io_error().is_some());
+                err_count += 1;
+            }
+        }
+    }
+    assert_eq!(ok_count, 4); // r1, r1/a.fr, r2, r2/b.fr
+    assert_eq!(err_count, 1);
+
+    let par_entries = wb.threads(2).build_parallel().collect_entries();
+    let par_ok = par_entries.iter().filter(|r| r.is_ok()).count();
+    let par_err = par_entries.iter().filter(|r| r.is_err()).count();
+    assert_eq!(par_ok, 4);
+    assert_eq!(par_err, 1);
+}
+
+#[test]
+fn walk_follow_links_and_loop_detection() {
+    let tmp = TempDir::new("symlinks");
+    tmp.write("real_dir/file.txt", "hello");
+    tmp.mkdir("sub");
+
+    let link_target = tmp.path().join("real_dir");
+    let loop_link = tmp.path().join("sub").join("back_to_root");
+
+    // Creating symlinks on Windows may require elevated privileges or Developer Mode;
+    // run full symlink & loop assertions whenever symlink creation is permitted.
+    if fs::soft_link(tmp.path(), &loop_link).is_ok() {
+        let mut wb = WalkBuilder::new(tmp.path());
+        wb.git_global(false).parents(false).follow_links(true);
+
+        let mut saw_loop = false;
+        for res in wb.build() {
+            if let Err(err) = res {
+                match err {
+                    Error::Loop { .. } => saw_loop = true,
+                    Error::WithDepth { err: inner, .. } => {
+                        if matches!(*inner, Error::Loop { .. }) {
+                            saw_loop = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_loop, "expected Error::Loop when following cyclic symlink");
+
+        // Verify parallel walker also detects the loop without hanging.
+        let par_loop = AtomicUsize::new(0);
+        wb.threads(2).build_parallel().visit(|res| {
+            if let Err(err) = res {
+                match err {
+                    Error::Loop { .. } => {
+                        par_loop.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Error::WithDepth { err: inner, .. } => {
+                        if matches!(*inner, Error::Loop { .. }) {
+                            par_loop.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WalkState::Continue
+        });
+        assert_eq!(par_loop.load(Ordering::Relaxed), 1);
+    }
+
+    // Even if symlinks cannot be created, follow_links(true) must work cleanly
+    // on regular directory trees.
+    let mut wb2 = WalkBuilder::new(&link_target);
+    wb2.git_global(false).parents(false).follow_links(true);
+    let got = collect_rel_walk(&wb2, &link_target);
+    assert!(got.contains("file.txt"));
+}
+
+#[test]
+fn gitignore_from_file_convenience() {
+    let tmp = TempDir::new("gi_file");
+    tmp.write(".gitignore", "*.o\n!keep.o\n");
+    let (gi, err) = Gitignore::new(tmp.path().join(".gitignore"));
+    assert!(err.is_none());
+    assert!(gi.matched(tmp.path().join("main.o"), false).is_ignore());
+    assert!(gi.matched(tmp.path().join("keep.o"), false).is_whitelist());
+}
+
+#[test]
+fn walk_discovers_nested_git_repo_and_worktree_exclude() {
+    let tmp = TempDir::new("nested_repo");
+    // Outer non-git directory has a `.gitignore` that should NOT apply with
+    // `require_git(true)`.
+    tmp.write(".gitignore", "*.outer_ign\n");
+    tmp.write("top.outer_ign", "visible");
+
+    // Inner git repo has a `.git` file pointing to a separate gitdir with
+    // `info/exclude`, plus its own `.gitignore`.
+    tmp.write("actual_gitdir/info/exclude", "*.wt_excl\n");
+    tmp.write("subrepo/.git", "gitdir: ../actual_gitdir\n");
+    tmp.write("subrepo/.gitignore", "*.sub_ign\n");
+    tmp.write("subrepo/keep.fr", "ok");
+    tmp.write("subrepo/drop.sub_ign", "no");
+    tmp.write("subrepo/drop.wt_excl", "no");
+
+    let mut wb = WalkBuilder::new(tmp.path());
+    wb.git_global(false).parents(false).require_git(true);
+    let got = collect_rel_walk(&wb, tmp.path());
+
+    assert!(got.contains("top.outer_ign"));
+    assert!(got.contains("subrepo/keep.fr"));
+    assert!(!got.contains("subrepo/drop.sub_ign"));
+    assert!(!got.contains("subrepo/drop.wt_excl"));
+    assert_eq!(collect_rel_parallel(&wb, tmp.path()), got);
+}
+
+#[test]
+fn gitignore_global_does_not_panic() {
+    let (_gi, _err) = Gitignore::global();
+}

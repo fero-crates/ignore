@@ -1,0 +1,184 @@
+//! Higher-precedence glob overrides (include/exclude filters).
+//!
+//! Unlike `.gitignore` rules, override patterns invert `!`:
+//! - A pattern **without** a leading `!` is a **whitelist (include)** rule
+//!   (e.g. `*.fr`, `src/**/*.{fr,rs}`).
+//! - A pattern **with** a leading `!` is an **ignore (exclude)** rule (e.g.
+//!   `!*.log`, `!target/`).
+//!
+//! When one or more whitelist rules are present, any non-directory file that
+//! does not match a whitelist rule is ignored, while directories continue to be
+//! traversed unless explicitly excluded with `!dir/`.
+//!
+//! Overrides take precedence over hidden-file filtering and all `.ignore` /
+//! `.gitignore` files.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::path::Path;
+//!
+//! use ignore::overrides::OverrideBuilder;
+//!
+//! let mut builder = OverrideBuilder::new(Path::new("/repo"));
+//! builder.add("*.fr").unwrap();
+//! builder.add("!generated.fr").unwrap();
+//! let ov = builder.build().unwrap();
+//!
+//! assert!(ov.matched(Path::new("/repo/src/main.fr"), false).is_whitelist());
+//! assert!(ov.matched(Path::new("/repo/src/generated.fr"), false).is_ignore());
+//! assert!(ov.matched(Path::new("/repo/README.md"), false).is_ignore());
+//! // Directories remain traversable so nested `.fr` files can be found.
+//! assert!(ov.matched(Path::new("/repo/src"), true).is_none());
+//! ```
+
+use std::path::Path;
+
+use crate::{
+    error::Error,
+    gitignore::{Gitignore, GitignoreBuilder, Match},
+};
+
+/// A builder for constructing an [`Override`] glob matcher.
+#[derive(Clone, Debug)]
+pub struct OverrideBuilder {
+    builder: GitignoreBuilder,
+}
+
+impl OverrideBuilder {
+    /// Creates a new `OverrideBuilder` rooted at `root`.
+    pub fn new<P: AsRef<Path>>(root: P) -> OverrideBuilder {
+        let mut builder = GitignoreBuilder::new(root);
+        builder.escape_braces(false);
+        OverrideBuilder { builder }
+    }
+
+    /// Configures whether override glob matching is case-insensitive.
+    ///
+    /// Defaults to `false`.
+    pub fn case_insensitive(&mut self, yes: bool) -> &mut OverrideBuilder {
+        self.builder.case_insensitive(yes);
+        self
+    }
+
+    /// Adds an override glob pattern.
+    ///
+    /// - Patterns without a leading `!` are **include (whitelist)** globs.
+    /// - Patterns with a leading `!` are **exclude (ignore)** globs.
+    /// - Brace alternation such as `*.{fr,rs}` is supported.
+    pub fn add(&mut self, glob: &str) -> Result<&mut OverrideBuilder, Error> {
+        if glob.is_empty() {
+            return Ok(self);
+        }
+        // Override syntax is the inverse of gitignore:
+        //   "!pat"  -> gitignore ignore rule "pat" (escaping leading # or !)
+        //   "pat"   -> gitignore whitelist rule "!pat"
+        let mut translated = String::with_capacity(glob.len() + 2);
+        if let Some(rest) = glob.strip_prefix('!') {
+            if rest.is_empty() {
+                return Ok(self);
+            }
+            if rest.starts_with('#') || rest.starts_with('!') {
+                translated.push('\\');
+            }
+            translated.push_str(rest);
+        } else {
+            translated.push('!');
+            translated.push_str(glob);
+        }
+        self.builder.add_line(None, translated.as_str())?;
+        Ok(self)
+    }
+
+    /// Compiles all added override patterns into an [`Override`] matcher.
+    pub fn build(&self) -> Result<Override, Error> {
+        let gi = self.builder.build()?;
+        Ok(Override { gi })
+    }
+}
+
+/// A compiled set of high-precedence include/exclude override globs.
+#[derive(Clone, Debug)]
+pub struct Override {
+    gi: Gitignore,
+}
+
+impl Override {
+    /// Creates an empty `Override` matcher that matches nothing.
+    pub fn empty() -> Override {
+        Override {
+            gi: Gitignore::empty(),
+        }
+    }
+
+    /// Returns `true` if no override patterns have been added.
+    pub fn is_empty(&self) -> bool {
+        self.gi.is_empty()
+    }
+
+    /// Returns the total number of compiled override patterns.
+    pub fn len(&self) -> usize {
+        self.gi.len()
+    }
+
+    /// Returns the number of exclude (`!`) override patterns.
+    pub fn num_ignores(&self) -> usize {
+        self.gi.num_ignores()
+    }
+
+    /// Returns the number of include (whitelist) override patterns.
+    pub fn num_whitelists(&self) -> usize {
+        self.gi.num_whitelists()
+    }
+
+    /// Matches `path` directly against the override rules.
+    ///
+    /// If at least one whitelist rule is present and a non-directory path does
+    /// not match any rule, [`Match::Ignore`] is returned.
+    pub fn matched<P: AsRef<Path>>(&self, path: P, is_dir: bool) -> Match {
+        let mut buf: Vec<usize> = Vec::new();
+        self.matched_with_buf(path.as_ref(), is_dir, &mut buf)
+    }
+
+    /// Matches `path` and its parent directories against the override rules.
+    pub fn matched_path_or_any_parents<P: AsRef<Path>>(&self, path: P, is_dir: bool) -> Match {
+        let mut buf: Vec<usize> = Vec::new();
+        self.matched_path_or_any_parents_with_buf(path.as_ref(), is_dir, &mut buf)
+    }
+
+    pub(crate) fn matched_with_buf(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        buf: &mut Vec<usize>,
+    ) -> Match {
+        if self.gi.is_empty() {
+            return Match::None;
+        }
+        let m = self.gi.matched_with_buf(path, is_dir, buf);
+        if m.is_none() && !is_dir && self.gi.num_whitelists() > 0 {
+            Match::Ignore(0)
+        } else {
+            m
+        }
+    }
+
+    pub(crate) fn matched_path_or_any_parents_with_buf(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        buf: &mut Vec<usize>,
+    ) -> Match {
+        if self.gi.is_empty() {
+            return Match::None;
+        }
+        let m = self
+            .gi
+            .matched_path_or_any_parents_with_buf(path, is_dir, buf);
+        if m.is_none() && !is_dir && self.gi.num_whitelists() > 0 {
+            Match::Ignore(0)
+        } else {
+            m
+        }
+    }
+}

@@ -1,0 +1,1014 @@
+use std::{
+    collections::VecDeque,
+    ffi::{OsStr, OsString},
+    fs::{self, FileType, Metadata},
+    io, mem,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+
+use crate::{
+    error::Error,
+    gitignore::Gitignore,
+    matcher::{DirFlags, MatcherNode, WalkConfig},
+    overrides::Override,
+};
+
+/// Controls whether a parallel walk continues, skips a directory's subtree, or
+/// terminates early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkState {
+    /// Continue walking normally.
+    Continue,
+    /// If the yielded entry is a directory, skip descending into its children.
+    /// For files, behaves identically to [`WalkState::Continue`].
+    Skip,
+    /// Stop the entire walk as soon as possible.
+    Quit,
+}
+
+/// A directory entry yielded by [`Walk`] or [`WalkParallel`].
+#[derive(Clone, Debug)]
+pub struct DirEntry {
+    path: PathBuf,
+    depth: usize,
+    file_type: Option<FileType>,
+    is_symlink: bool,
+    follow_links: bool,
+}
+
+impl DirEntry {
+    /// Returns the path of this entry.
+    pub fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+
+    /// Consumes this entry and returns its owned `PathBuf`.
+    pub fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    /// Returns the depth of this entry relative to its walk root (`0` for the
+    /// root itself, `1` for direct children, and so on).
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Returns the `FileType` of this entry, if known.
+    ///
+    /// When [`WalkBuilder::follow_links`] is enabled, this reflects the
+    /// target's file type for symbolic links.
+    pub fn file_type(&self) -> Option<FileType> {
+        self.file_type
+    }
+
+    /// Returns the file name component of this entry's path, or the full path
+    /// as an `OsStr` if it has no final normal component (such as `/`).
+    pub fn file_name(&self) -> &OsStr {
+        match self.path.file_name() {
+            Some(name) => name,
+            None => self.path.as_os_str(),
+        }
+    }
+
+    /// Returns `true` if this entry itself is a symbolic link (even when
+    /// [`WalkBuilder::follow_links`] is enabled).
+    pub fn path_is_symlink(&self) -> bool {
+        self.is_symlink
+    }
+
+    /// Queries the filesystem metadata for this entry.
+    ///
+    /// Follows symbolic links if [`WalkBuilder::follow_links`] was enabled on
+    /// the builder; otherwise returns the link's own metadata.
+    pub fn metadata(&self) -> io::Result<Metadata> {
+        if self.follow_links {
+            fs::metadata(&self.path)
+        } else {
+            fs::symlink_metadata(&self.path)
+        }
+    }
+}
+
+/// Configures and builds a single-threaded [`Walk`] or parallel
+/// [`WalkParallel`] directory traversal.
+///
+/// By default, `WalkBuilder` enables standard ignore filtering:
+/// - `hidden(true)` — skips dot-files and dot-directories (e.g. `.git`,
+///   `.DS_Store`)
+/// - `parents(true)` — reads ignore files from parent directories up to the git
+///   root
+/// - `ignore(true)` — respects `.ignore` files (taking precedence over
+///   `.gitignore`)
+/// - `git_ignore(true)` — respects `.gitignore` files
+/// - `git_exclude(true)` — respects `.git/info/exclude`
+/// - `git_global(true)` — respects global gitignore (`~/.config/git/ignore` or
+///   `~/.gitignore_global`)
+/// - `require_git(true)` — only applies git ignore rules inside a git
+///   repository
+/// - `follow_links(false)` — does not follow symbolic links
+/// - `threads(0)` — automatically selects worker count for [`WalkParallel`]
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+///
+/// use ignore::WalkBuilder;
+///
+/// for entry in WalkBuilder::new(Path::new(".")).build() {
+///     if let Ok(dent) = entry {
+///         if dent.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+///             let _ = dent.path();
+///         }
+///     }
+/// }
+/// ```
+#[derive(Clone, Debug)]
+pub struct WalkBuilder {
+    roots: Vec<PathBuf>,
+    hidden: bool,
+    parents: bool,
+    git_ignore: bool,
+    git_exclude: bool,
+    git_global: bool,
+    ignore: bool,
+    require_git: bool,
+    max_depth: Option<usize>,
+    follow_links: bool,
+    threads: usize,
+    custom_ignore_filenames: Vec<String>,
+    overrides: Override,
+}
+
+impl WalkBuilder {
+    /// Creates a new `WalkBuilder` starting at `root`.
+    pub fn new<P: AsRef<Path>>(root: P) -> WalkBuilder {
+        WalkBuilder {
+            roots: vec![root.as_ref().to_path_buf()],
+            hidden: true,
+            parents: true,
+            git_ignore: true,
+            git_exclude: true,
+            git_global: true,
+            ignore: true,
+            require_git: true,
+            max_depth: None,
+            follow_links: false,
+            threads: 0,
+            custom_ignore_filenames: Vec::new(),
+            overrides: Override::empty(),
+        }
+    }
+
+    /// Adds an additional root path to traverse.
+    pub fn add<P: AsRef<Path>>(&mut self, path: P) -> &mut WalkBuilder {
+        self.roots.push(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Enables or disables skipping hidden files and directories (entries whose
+    /// names begin with `.`).
+    ///
+    /// Defaults to `true`.
+    pub fn hidden(&mut self, yes: bool) -> &mut WalkBuilder {
+        self.hidden = yes;
+        self
+    }
+
+    /// Enables or disables reading ignore files from parent directories above
+    /// the walk root (up to the enclosing git repository root).
+    ///
+    /// Defaults to `true`.
+    pub fn parents(&mut self, yes: bool) -> &mut WalkBuilder {
+        self.parents = yes;
+        self
+    }
+
+    /// Enables or disables respecting `.gitignore` files.
+    ///
+    /// Defaults to `true`.
+    pub fn git_ignore(&mut self, yes: bool) -> &mut WalkBuilder {
+        self.git_ignore = yes;
+        self
+    }
+
+    /// Enables or disables respecting `.git/info/exclude`.
+    ///
+    /// Defaults to `true`.
+    pub fn git_exclude(&mut self, yes: bool) -> &mut WalkBuilder {
+        self.git_exclude = yes;
+        self
+    }
+
+    /// Enables or disables respecting the user's global gitignore file
+    /// (`~/.config/git/ignore` via `dirs::config_dir` or
+    /// `$HOME/.gitignore_global`).
+    ///
+    /// Defaults to `true`.
+    pub fn git_global(&mut self, yes: bool) -> &mut WalkBuilder {
+        self.git_global = yes;
+        self
+    }
+
+    /// Enables or disables respecting `.ignore` files (which take precedence
+    /// over `.gitignore` in the same directory).
+    ///
+    /// Defaults to `true`.
+    pub fn ignore(&mut self, yes: bool) -> &mut WalkBuilder {
+        self.ignore = yes;
+        self
+    }
+
+    /// Controls whether git-related ignore files (`.gitignore`,
+    /// `.git/info/exclude`, global gitignore) require being inside a git
+    /// repository (a `.git` directory or file in the root or an ancestor).
+    ///
+    /// Defaults to `true`.
+    pub fn require_git(&mut self, yes: bool) -> &mut WalkBuilder {
+        self.require_git = yes;
+        self
+    }
+
+    /// Sets the maximum recursion depth.
+    ///
+    /// The walk root has depth `0`, its direct children have depth `1`, and so
+    /// on. `None` removes any depth limit.
+    pub fn max_depth(&mut self, depth: Option<usize>) -> &mut WalkBuilder {
+        self.max_depth = depth;
+        self
+    }
+
+    /// Controls whether symbolic links are followed during traversal.
+    ///
+    /// When enabled, directory loops are detected via canonical ancestor
+    /// tracking and reported as [`Error::Loop`]. Defaults to `false`.
+    pub fn follow_links(&mut self, yes: bool) -> &mut WalkBuilder {
+        self.follow_links = yes;
+        self
+    }
+
+    /// Sets the number of worker threads used by [`WalkParallel`].
+    ///
+    /// A value of `0` (the default) automatically chooses a thread count based
+    /// on `std::thread::available_parallelism`.
+    pub fn threads(&mut self, n: usize) -> &mut WalkBuilder {
+        self.threads = n;
+        self
+    }
+
+    /// Registers an additional ignore filename (such as `.rgignore` or
+    /// `.fdignore`) to read in every traversed directory.
+    ///
+    /// Custom ignore files take higher precedence than `.ignore` and
+    /// `.gitignore` in the same directory.
+    pub fn add_custom_ignore_filename(&mut self, name: &str) -> &mut WalkBuilder {
+        self.custom_ignore_filenames.push(String::from(name));
+        self
+    }
+
+    /// Attaches high-precedence include/exclude [`Override`] globs.
+    ///
+    /// Overrides take precedence over hidden-file filtering and all ignore
+    /// files.
+    pub fn overrides(&mut self, overrides: Override) -> &mut WalkBuilder {
+        self.overrides = overrides;
+        self
+    }
+
+    /// Enables or disables all standard filters at once (`hidden`, `parents`,
+    /// `ignore`, `git_ignore`, `git_global`, `git_exclude`).
+    pub fn standard_filters(&mut self, yes: bool) -> &mut WalkBuilder {
+        self.hidden = yes;
+        self.parents = yes;
+        self.ignore = yes;
+        self.git_ignore = yes;
+        self.git_global = yes;
+        self.git_exclude = yes;
+        self
+    }
+
+    fn build_config(&self) -> Arc<WalkConfig> {
+        let global_gitignore = if self.git_global {
+            Gitignore::global().0
+        } else {
+            Gitignore::empty()
+        };
+        Arc::new(WalkConfig {
+            hidden: self.hidden,
+            parents: self.parents,
+            git_ignore: self.git_ignore,
+            git_exclude: self.git_exclude,
+            git_global: self.git_global,
+            ignore: self.ignore,
+            require_git: self.require_git,
+            max_depth: self.max_depth,
+            follow_links: self.follow_links,
+            threads: self.threads,
+            custom_ignore_filenames: self.custom_ignore_filenames.clone(),
+            overrides: self.overrides.clone(),
+            global_gitignore,
+        })
+    }
+
+    /// Builds a single-threaded [`Walk`] iterator.
+    pub fn build(&self) -> Walk {
+        let cfg = self.build_config();
+        let mut roots = VecDeque::with_capacity(self.roots.len());
+        for r in self.roots.iter() {
+            roots.push_back(r.clone());
+        }
+        Walk {
+            cfg,
+            roots,
+            stack: Vec::new(),
+            match_buf: Vec::new(),
+        }
+    }
+
+    /// Builds a multi-threaded [`WalkParallel`] walker.
+    pub fn build_parallel(&self) -> WalkParallel {
+        let cfg = self.build_config();
+        WalkParallel {
+            cfg,
+            roots: self.roots.clone(),
+        }
+    }
+}
+
+// --- Shared directory scanning primitives ------------------------------------
+
+#[inline]
+fn can_descend(depth: usize, max_depth: Option<usize>) -> bool {
+    match max_depth {
+        Some(max) => depth < max,
+        None => true,
+    }
+}
+
+struct DirJob {
+    path: PathBuf,
+    depth: usize,
+    walk_root: PathBuf,
+    matcher: Arc<MatcherNode>,
+    ancestors: Arc<Vec<PathBuf>>,
+}
+
+struct PendingEntry {
+    result: Result<DirEntry, Error>,
+    descend: Option<DirJob>,
+}
+
+fn prepare_root(root: PathBuf, cfg: &WalkConfig) -> (Result<DirEntry, Error>, Option<DirJob>) {
+    let raw_meta = fs::symlink_metadata(&root);
+    let (file_type, is_symlink) = match raw_meta {
+        Ok(m) => {
+            let raw_ft = m.file_type();
+            let sym = raw_ft.is_symlink();
+            if cfg.follow_links && sym {
+                match fs::metadata(&root) {
+                    Ok(target) => (target.file_type(), true),
+                    Err(e) => {
+                        return (Err(Error::from_io(e).with_path(root).with_depth(0)), None);
+                    }
+                }
+            } else {
+                (raw_ft, sym)
+            }
+        }
+        Err(e) => {
+            return (Err(Error::from_io(e).with_path(root).with_depth(0)), None);
+        }
+    };
+
+    let is_dir = file_type.is_dir();
+    let descend = if is_dir && can_descend(0, cfg.max_depth) {
+        let matcher = MatcherNode::for_root(root.as_path(), cfg);
+        let ancestors = if cfg.follow_links {
+            match fs::canonicalize(&root) {
+                Ok(c) => Arc::new(vec![c]),
+                Err(_) => Arc::new(Vec::new()),
+            }
+        } else {
+            Arc::new(Vec::new())
+        };
+        Some(DirJob {
+            path: root.clone(),
+            depth: 0,
+            walk_root: root.clone(),
+            matcher,
+            ancestors,
+        })
+    } else {
+        None
+    };
+
+    let entry = DirEntry {
+        path: root,
+        depth: 0,
+        file_type: Some(file_type),
+        is_symlink,
+        follow_links: cfg.follow_links,
+    };
+    (Ok(entry), descend)
+}
+
+struct RawEntry {
+    path: PathBuf,
+    file_name: OsString,
+    file_type: io::Result<FileType>,
+}
+
+fn scan_directory(
+    job: &DirJob,
+    cfg: &WalkConfig,
+    match_buf: &mut Vec<usize>,
+) -> Result<Vec<PendingEntry>, Error> {
+    let rd = match fs::read_dir(&job.path) {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(Error::from_io(e)
+                .with_path(job.path.clone())
+                .with_depth(job.depth));
+        }
+    };
+
+    let child_depth = job.depth + 1;
+    let mut flags = DirFlags::default();
+    let mut raw_entries: Vec<RawEntry> = Vec::new();
+    let mut out: Vec<PendingEntry> = Vec::new();
+    let has_custom_names = !cfg.custom_ignore_filenames.is_empty();
+
+    for item in rd {
+        let dent = match item {
+            Ok(d) => d,
+            Err(e) => {
+                out.push(PendingEntry {
+                    result: Err(Error::from_io(e)
+                        .with_path(job.path.clone())
+                        .with_depth(child_depth)),
+                    descend: None,
+                });
+                continue;
+            }
+        };
+
+        let name = dent.file_name();
+        let name_bytes = name.as_encoded_bytes();
+        if name_bytes == b".git" {
+            flags.has_git = true;
+        } else if name_bytes == b".gitignore" {
+            flags.has_gitignore = true;
+        } else if name_bytes == b".ignore" {
+            flags.has_ignore = true;
+        }
+        if has_custom_names && !flags.has_custom {
+            for custom in cfg.custom_ignore_filenames.iter() {
+                if name_bytes == custom.as_bytes() {
+                    flags.has_custom = true;
+                    break;
+                }
+            }
+        }
+
+        let ft = dent.file_type();
+        raw_entries.push(RawEntry {
+            path: dent.path(),
+            file_name: name,
+            file_type: ft,
+        });
+    }
+
+    let dir_matcher = MatcherNode::extend_for_dir(&job.matcher, job.path.as_path(), flags, cfg);
+    let may_descend = can_descend(child_depth, cfg.max_depth);
+
+    out.reserve(raw_entries.len());
+    for raw in raw_entries {
+        let raw_ft = match raw.file_type {
+            Ok(t) => t,
+            Err(e) => {
+                out.push(PendingEntry {
+                    result: Err(Error::from_io(e)
+                        .with_path(raw.path)
+                        .with_depth(child_depth)),
+                    descend: None,
+                });
+                continue;
+            }
+        };
+
+        let path_is_symlink = raw_ft.is_symlink();
+        let effective_ft = if cfg.follow_links && path_is_symlink {
+            match fs::metadata(&raw.path) {
+                Ok(m) => m.file_type(),
+                Err(e) => {
+                    out.push(PendingEntry {
+                        result: Err(Error::from_io(e)
+                            .with_path(raw.path)
+                            .with_depth(child_depth)),
+                        descend: None,
+                    });
+                    continue;
+                }
+            }
+        } else {
+            raw_ft
+        };
+
+        let is_dir = effective_ft.is_dir();
+
+        if dir_matcher.is_ignored(
+            cfg,
+            raw.path.as_path(),
+            raw.file_name.as_os_str(),
+            is_dir,
+            child_depth,
+            job.walk_root.as_path(),
+            match_buf,
+        ) {
+            continue;
+        }
+
+        let mut descend_job: Option<DirJob> = None;
+        if is_dir && may_descend {
+            if cfg.follow_links {
+                match fs::canonicalize(&raw.path) {
+                    Ok(canon) => {
+                        let mut found_loop = false;
+                        for anc in job.ancestors.iter() {
+                            if anc == &canon {
+                                found_loop = true;
+                                break;
+                            }
+                        }
+                        if found_loop {
+                            out.push(PendingEntry {
+                                result: Err(Error::Loop {
+                                    ancestor: canon,
+                                    child: raw.path,
+                                }
+                                .with_depth(child_depth)),
+                                descend: None,
+                            });
+                            continue;
+                        }
+                        let mut next_anc = Vec::with_capacity(job.ancestors.len() + 1);
+                        for anc in job.ancestors.iter() {
+                            next_anc.push(anc.clone());
+                        }
+                        next_anc.push(canon);
+                        descend_job = Some(DirJob {
+                            path: raw.path.clone(),
+                            depth: child_depth,
+                            walk_root: job.walk_root.clone(),
+                            matcher: Arc::clone(&dir_matcher),
+                            ancestors: Arc::new(next_anc),
+                        });
+                    }
+                    Err(e) => {
+                        out.push(PendingEntry {
+                            result: Err(Error::from_io(e)
+                                .with_path(raw.path)
+                                .with_depth(child_depth)),
+                            descend: None,
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                descend_job = Some(DirJob {
+                    path: raw.path.clone(),
+                    depth: child_depth,
+                    walk_root: job.walk_root.clone(),
+                    matcher: Arc::clone(&dir_matcher),
+                    ancestors: Arc::clone(&job.ancestors),
+                });
+            }
+        }
+
+        out.push(PendingEntry {
+            result: Ok(DirEntry {
+                path: raw.path,
+                depth: child_depth,
+                file_type: Some(effective_ft),
+                is_symlink: path_is_symlink,
+                follow_links: cfg.follow_links,
+            }),
+            descend: descend_job,
+        });
+    }
+
+    Ok(out)
+}
+
+// --- Single-threaded Walk ----------------------------------------------------
+
+enum StackItem {
+    PendingDir(DirJob),
+    Loaded(Vec<PendingEntry>),
+}
+
+/// A single-threaded, `.gitignore`-aware directory iterator built by
+/// [`WalkBuilder::build`].
+pub struct Walk {
+    cfg: Arc<WalkConfig>,
+    roots: VecDeque<PathBuf>,
+    stack: Vec<StackItem>,
+    match_buf: Vec<usize>,
+}
+
+impl Iterator for Walk {
+    type Item = Result<DirEntry, Error>;
+
+    fn next(&mut self) -> Option<Result<DirEntry, Error>> {
+        loop {
+            match self.stack.pop() {
+                Some(StackItem::Loaded(mut entries)) => {
+                    if let Some(entry) = entries.pop() {
+                        if !entries.is_empty() {
+                            self.stack.push(StackItem::Loaded(entries));
+                        }
+                        if let Some(sub) = entry.descend {
+                            self.stack.push(StackItem::PendingDir(sub));
+                        }
+                        return Some(entry.result);
+                    }
+                }
+                Some(StackItem::PendingDir(job)) => {
+                    match scan_directory(&job, self.cfg.as_ref(), &mut self.match_buf) {
+                        Ok(mut entries) => {
+                            if !entries.is_empty() {
+                                entries.reverse();
+                                self.stack.push(StackItem::Loaded(entries));
+                            }
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                None => {
+                    let root = self.roots.pop_front()?;
+                    let (res, descend) = prepare_root(root, self.cfg.as_ref());
+                    if let Some(job) = descend {
+                        self.stack.push(StackItem::PendingDir(job));
+                    }
+                    return Some(res);
+                }
+            }
+        }
+    }
+}
+
+// --- Multi-threaded WalkParallel ---------------------------------------------
+
+enum WorkItem {
+    Root(PathBuf),
+    Dir(DirJob),
+}
+
+struct QueueState {
+    queue: VecDeque<WorkItem>,
+    active: usize,
+    waiters: usize,
+    quit: bool,
+}
+
+struct SharedWork {
+    cfg: Arc<WalkConfig>,
+    state: Mutex<QueueState>,
+    cv: Condvar,
+    quit_flag: AtomicBool,
+}
+
+impl SharedWork {
+    fn signal_quit(&self) {
+        self.quit_flag.store(true, Ordering::Release);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.quit = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Ensures `active` is always decremented and waiting threads are woken even
+/// if a visitor closure panics.
+struct ActiveGuard<'a> {
+    shared: &'a SharedWork,
+    is_active: bool,
+}
+
+impl<'a> Drop for ActiveGuard<'a> {
+    fn drop(&mut self) {
+        if self.is_active {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active > 0 {
+                st.active -= 1;
+            }
+            if thread::panicking() {
+                self.shared.quit_flag.store(true, Ordering::Release);
+                st.quit = true;
+            }
+            if st.quit || (st.queue.is_empty() && st.active == 0) {
+                self.shared.cv.notify_all();
+            }
+        }
+    }
+}
+
+fn worker_loop<V>(shared: &SharedWork, mut visitor: V)
+where
+    V: FnMut(Result<DirEntry, Error>) -> WalkState,
+{
+    let mut guard = ActiveGuard {
+        shared,
+        is_active: false,
+    };
+    let mut local_work: Option<WorkItem> = None;
+    let mut match_buf: Vec<usize> = Vec::new();
+    let mut new_dirs: Vec<WorkItem> = Vec::new();
+
+    loop {
+        if shared.quit_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let work = match local_work.take() {
+            Some(w) => w,
+            None => {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_active {
+                    st.active -= 1;
+                    guard.is_active = false;
+                }
+                let acquired = loop {
+                    if st.quit || shared.quit_flag.load(Ordering::Acquire) {
+                        st.quit = true;
+                        shared.cv.notify_all();
+                        break None;
+                    }
+                    if let Some(w) = st.queue.pop_front() {
+                        st.active += 1;
+                        guard.is_active = true;
+                        break Some(w);
+                    }
+                    if st.active == 0 {
+                        shared.cv.notify_all();
+                        break None;
+                    }
+                    st.waiters += 1;
+                    st = shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    st.waiters -= 1;
+                };
+                match acquired {
+                    Some(w) => w,
+                    None => break,
+                }
+            }
+        };
+
+        new_dirs.clear();
+
+        match work {
+            WorkItem::Root(root) => {
+                let (res, descend) = prepare_root(root, shared.cfg.as_ref());
+                match visitor(res) {
+                    WalkState::Continue => {
+                        if let Some(job) = descend {
+                            new_dirs.push(WorkItem::Dir(job));
+                        }
+                    }
+                    WalkState::Skip => {}
+                    WalkState::Quit => {
+                        shared.signal_quit();
+                        break;
+                    }
+                }
+            }
+            WorkItem::Dir(job) => match scan_directory(&job, shared.cfg.as_ref(), &mut match_buf) {
+                Ok(entries) => {
+                    for entry in entries {
+                        if shared.quit_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match visitor(entry.result) {
+                            WalkState::Continue => {
+                                if let Some(sub) = entry.descend {
+                                    new_dirs.push(WorkItem::Dir(sub));
+                                }
+                            }
+                            WalkState::Skip => {}
+                            WalkState::Quit => {
+                                shared.signal_quit();
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if visitor(Err(e)) == WalkState::Quit {
+                        shared.signal_quit();
+                        break;
+                    }
+                }
+            },
+        }
+
+        if shared.quit_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        if new_dirs.len() == 1 {
+            // Zero-lock fast path: continue directly on this worker.
+            local_work = new_dirs.pop();
+        } else if new_dirs.len() > 1 {
+            // Keep one subdirectory locally and batch-push the rest once.
+            local_work = new_dirs.pop();
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let pushed = new_dirs.len();
+            for item in new_dirs.drain(..) {
+                st.queue.push_back(item);
+            }
+            if st.waiters > 0 {
+                if pushed == 1 {
+                    shared.cv.notify_one();
+                } else {
+                    shared.cv.notify_all();
+                }
+            }
+        }
+    }
+}
+
+/// A multi-threaded, `.gitignore`-aware directory walker built by
+/// [`WalkBuilder::build_parallel`].
+///
+/// Work is distributed across worker threads through a shared queue with
+/// per-worker local continuation and condition-variable synchronization for
+/// clean termination and early [`WalkState::Quit`] / [`WalkState::Skip`]
+/// support.
+#[derive(Clone, Debug)]
+pub struct WalkParallel {
+    cfg: Arc<WalkConfig>,
+    roots: Vec<PathBuf>,
+}
+
+impl WalkParallel {
+    fn resolve_threads(&self) -> usize {
+        if self.cfg.threads > 0 {
+            self.cfg.threads
+        } else {
+            let avail = match thread::available_parallelism() {
+                Ok(n) => n.get(),
+                Err(_) => 1,
+            };
+            if avail > 12 { 12 } else { avail }
+        }
+    }
+
+    /// Runs the parallel traversal, invoking `visitor` for every visited entry
+    /// or error across worker threads.
+    ///
+    /// Returning [`WalkState::Skip`] skips descending into the current
+    /// directory; returning [`WalkState::Quit`] halts all workers promptly.
+    pub fn visit<F>(&self, visitor: F)
+    where
+        F: Fn(Result<DirEntry, Error>) -> WalkState + Send + Sync,
+    {
+        let visitor_ref = &visitor;
+        self.run(|| move |entry| visitor_ref(entry));
+    }
+
+    /// Runs the parallel traversal with per-worker visitor state constructed by
+    /// calling `mkf` once per worker thread.
+    ///
+    /// Using per-worker closures avoids shared-mutex contention when
+    /// accumulating results across threads.
+    pub fn run<F, V>(&self, mut mkf: F)
+    where
+        F: FnMut() -> V,
+        V: FnMut(Result<DirEntry, Error>) -> WalkState + Send,
+    {
+        let num_threads = self.resolve_threads();
+        let mut queue = VecDeque::with_capacity(self.roots.len());
+        for r in self.roots.iter() {
+            queue.push_back(WorkItem::Root(r.clone()));
+        }
+
+        let shared = SharedWork {
+            cfg: Arc::clone(&self.cfg),
+            state: Mutex::new(QueueState {
+                queue,
+                active: 0,
+                waiters: 0,
+                quit: false,
+            }),
+            cv: Condvar::new(),
+            quit_flag: AtomicBool::new(false),
+        };
+
+        if num_threads <= 1 {
+            let visitor = mkf();
+            worker_loop(&shared, visitor);
+            return;
+        }
+
+        let mut visitors: Vec<V> = Vec::with_capacity(num_threads);
+        for _ in 0..num_threads {
+            visitors.push(mkf());
+        }
+
+        let main_visitor = visitors.pop().unwrap();
+        let shared_ref = &shared;
+
+        thread::scope(|s| {
+            for v in visitors {
+                s.spawn(move || {
+                    worker_loop(shared_ref, v);
+                });
+            }
+            worker_loop(shared_ref, main_visitor);
+        });
+    }
+
+    /// Traverses in parallel and returns all visited `Ok` entry paths.
+    ///
+    /// Each worker buffers paths in a thread-local `Vec` and merges once at
+    /// completion to minimize lock contention.
+    pub fn collect_paths(&self) -> Vec<PathBuf> {
+        let chunks: Mutex<Vec<Vec<PathBuf>>> = Mutex::new(Vec::new());
+        let chunks_ref = &chunks;
+        self.run(|| {
+            let mut collector = ChunkCollector {
+                local: Vec::new(),
+                out: chunks_ref,
+            };
+            move |res: Result<DirEntry, Error>| {
+                if let Ok(dent) = res {
+                    collector.push(dent.into_path());
+                }
+                WalkState::Continue
+            }
+        });
+        let all_chunks = chunks.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut total = 0usize;
+        for c in all_chunks.iter() {
+            total += c.len();
+        }
+        let mut out = Vec::with_capacity(total);
+        for mut c in all_chunks {
+            out.append(&mut c);
+        }
+        out
+    }
+
+    /// Traverses in parallel and returns all visited [`DirEntry`] results
+    /// (including errors).
+    pub fn collect_entries(&self) -> Vec<Result<DirEntry, Error>> {
+        let chunks: Mutex<Vec<Vec<Result<DirEntry, Error>>>> = Mutex::new(Vec::new());
+        let chunks_ref = &chunks;
+        self.run(|| {
+            let mut collector = ChunkCollector {
+                local: Vec::new(),
+                out: chunks_ref,
+            };
+            move |res: Result<DirEntry, Error>| {
+                collector.push(res);
+                WalkState::Continue
+            }
+        });
+        let all_chunks = chunks.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut total = 0usize;
+        for c in all_chunks.iter() {
+            total += c.len();
+        }
+        let mut out = Vec::with_capacity(total);
+        for mut c in all_chunks {
+            out.append(&mut c);
+        }
+        out
+    }
+}
+
+struct ChunkCollector<'a, T> {
+    local: Vec<T>,
+    out: &'a Mutex<Vec<Vec<T>>>,
+}
+
+impl<'a, T> ChunkCollector<'a, T> {
+    #[inline]
+    fn push(&mut self, item: T) {
+        self.local.push(item);
+    }
+}
+
+impl<'a, T> Drop for ChunkCollector<'a, T> {
+    fn drop(&mut self) {
+        if !self.local.is_empty() {
+            let taken = mem::take(&mut self.local);
+            let mut g = self.out.lock().unwrap_or_else(|e| e.into_inner());
+            g.push(taken);
+        }
+    }
+}
