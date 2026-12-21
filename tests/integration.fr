@@ -234,7 +234,10 @@ fn gitignore_braces_are_literal_and_windows_separators_normalized() {
 fn gitignore_case_insensitive_and_partial_errors() {
     let mut b = GitignoreBuilder::new(Path::new("/repo"));
     b.case_insensitive(true);
-    let err = b.add_str(Some(PathBuf::from(".gitignore")), "*.LOG\n[unclosed\ntarget/\n");
+    let err = b.add_str(
+        Some(PathBuf::from(".gitignore")),
+        "*.LOG\n[unclosed\ntarget/\n",
+    );
     assert!(err.is_some());
     let gi = b.build().unwrap();
     assert_eq!(gi.len(), 2);
@@ -297,7 +300,10 @@ fn overrides_include_exclude_and_braces() {
 fn walk_respects_gitignore_nested_override_and_parent_dir_exclusion() {
     let tmp = TempDir::new("nested_gi");
     tmp.mkdir(".git");
-    tmp.write(".gitignore", "*.log\n/root_only.txt\nbuild/\n!build/nope.txt\n");
+    tmp.write(
+        ".gitignore",
+        "*.log\n/root_only.txt\nbuild/\n!build/nope.txt\n",
+    );
     tmp.write("sub/.gitignore", "!special.log\n*.bak\n");
 
     tmp.write("keep.txt", "ok");

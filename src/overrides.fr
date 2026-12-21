@@ -1,10 +1,9 @@
 //! Higher-precedence glob overrides (include/exclude filters).
 //!
 //! Unlike `.gitignore` rules, override patterns invert `!`:
-//! - A pattern **without** a leading `!` is a **whitelist (include)** rule
-//!   (e.g. `*.fr`, `src/**/*.{fr,rs}`).
-//! - A pattern **with** a leading `!` is an **ignore (exclude)** rule (e.g.
-//!   `!*.log`, `!target/`).
+//! - A pattern **without** a leading `!` is a **whitelist (include)** rule (e.g. `*.fr`,
+//!   `src/**/*.{fr,rs}`).
+//! - A pattern **with** a leading `!` is an **ignore (exclude)** rule (e.g. `!*.log`, `!target/`).
 //!
 //! When one or more whitelist rules are present, any non-directory file that
 //! does not match a whitelist rule is ignored, while directories continue to be

@@ -98,18 +98,14 @@ impl DirEntry {
 /// [`WalkParallel`] directory traversal.
 ///
 /// By default, `WalkBuilder` enables standard ignore filtering:
-/// - `hidden(true)` — skips dot-files and dot-directories (e.g. `.git`,
-///   `.DS_Store`)
-/// - `parents(true)` — reads ignore files from parent directories up to the git
-///   root
-/// - `ignore(true)` — respects `.ignore` files (taking precedence over
-///   `.gitignore`)
+/// - `hidden(true)` — skips dot-files and dot-directories (e.g. `.git`, `.DS_Store`)
+/// - `parents(true)` — reads ignore files from parent directories up to the git root
+/// - `ignore(true)` — respects `.ignore` files (taking precedence over `.gitignore`)
 /// - `git_ignore(true)` — respects `.gitignore` files
 /// - `git_exclude(true)` — respects `.git/info/exclude`
 /// - `git_global(true)` — respects global gitignore (`~/.config/git/ignore` or
 ///   `~/.gitignore_global`)
-/// - `require_git(true)` — only applies git ignore rules inside a git
-///   repository
+/// - `require_git(true)` — only applies git ignore rules inside a git repository
 /// - `follow_links(false)` — does not follow symbolic links
 /// - `threads(0)` — automatically selects worker count for [`WalkParallel`]
 ///
@@ -122,7 +118,7 @@ impl DirEntry {
 ///
 /// for entry in WalkBuilder::new(Path::new(".")).build() {
 ///     if let Ok(dent) = entry {
-///         if dent.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+///         if dent.file_type().map_or(false, |ft| ft.is_file()) {
 ///             let _ = dent.path();
 ///         }
 ///     }
@@ -344,10 +340,7 @@ impl WalkBuilder {
 
 #[inline]
 fn can_descend(depth: usize, max_depth: Option<usize>) -> bool {
-    match max_depth {
-        Some(max) => depth < max,
-        None => true,
-    }
+    max_depth.map_or(true, |max| depth < max)
 }
 
 struct DirJob {
@@ -859,10 +852,7 @@ impl WalkParallel {
         if self.cfg.threads > 0 {
             self.cfg.threads
         } else {
-            let avail = match thread::available_parallelism() {
-                Ok(n) => n.get(),
-                Err(_) => 1,
-            };
+            let avail = thread::available_parallelism().map_or(1, |n| n.get());
             if avail > 12 { 12 } else { avail }
         }
     }

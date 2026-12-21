@@ -9,17 +9,15 @@
 //!
 //! From highest to lowest precedence during directory traversal:
 //!
-//! 1. **Overrides** ([`WalkBuilder::overrides`], built with
-//!    [`OverrideBuilder`])
+//! 1. **Overrides** ([`WalkBuilder::overrides`], built with [`OverrideBuilder`])
 //! 2. **Hidden files** ([`WalkBuilder::hidden`], enabled by default)
 //! 3. **Custom ignore files** ([`WalkBuilder::add_custom_ignore_filename`])
-//! 4. **`.ignore` files** ([`WalkBuilder::ignore`], overrides `.gitignore` in
-//!    the same directory)
-//! 5. **`.gitignore` files** ([`WalkBuilder::git_ignore`], from the deepest
-//!    directory up to the enclosing git repository root)
+//! 4. **`.ignore` files** ([`WalkBuilder::ignore`], overrides `.gitignore` in the same directory)
+//! 5. **`.gitignore` files** ([`WalkBuilder::git_ignore`], from the deepest directory up to the
+//!    enclosing git repository root)
 //! 6. **`.git/info/exclude`** ([`WalkBuilder::git_exclude`])
-//! 7. **Global gitignore** ([`WalkBuilder::git_global`], via `dirs::config_dir`
-//!    or `$HOME/.gitignore_global`)
+//! 7. **Global gitignore** ([`WalkBuilder::git_global`], via `dirs::config_dir` or
+//!    `$HOME/.gitignore_global`)
 //!
 //! # Examples
 //!
@@ -69,6 +67,8 @@
 //!         WalkState::Continue
 //!     });
 //! ```
+
+#![deny(missing_docs)]
 
 mod error;
 pub mod gitignore;

@@ -5,11 +5,10 @@
 //!
 //! - Blank lines and `#` comments (with `\#` escaping for literal `#`).
 //! - Trailing space trimming unless escaped with `\` (e.g. `foo\ `).
-//! - `!` negation (whitelist) rules, respecting gitignore's rule that a file
-//!   cannot be re-included if a parent directory is excluded.
-//! - Leading `/` or internal `/` anchors a pattern relative to the `.gitignore`
-//!   file's directory; patterns without a slash (other than a trailing `/`)
-//!   match at any depth (`**/pattern`).
+//! - `!` negation (whitelist) rules, respecting gitignore's rule that a file cannot be re-included
+//!   if a parent directory is excluded.
+//! - Leading `/` or internal `/` anchors a pattern relative to the `.gitignore` file's directory;
+//!   patterns without a slash (other than a trailing `/`) match at any depth (`**/pattern`).
 //! - Trailing `/` restricts a rule to directories only.
 //!
 //! # Examples
@@ -456,9 +455,8 @@ impl Gitignore {
         if self.rules.is_empty() {
             return Match::None;
         }
-        let rel = match self.relative_normalized(path) {
-            Some(r) => r,
-            None => return Match::None,
+        let Some(rel) = self.relative_normalized(path) else {
+            return Match::None;
         };
         if rel.is_empty() {
             return Match::None;
@@ -475,9 +473,8 @@ impl Gitignore {
         if self.rules.is_empty() {
             return Match::None;
         }
-        let rel = match self.relative_normalized(path) {
-            Some(r) => r,
-            None => return Match::None,
+        let Some(rel) = self.relative_normalized(path) else {
+            return Match::None;
         };
         let bytes = rel.as_ref();
         if bytes.is_empty() {
@@ -555,10 +552,9 @@ fn parse_gitignore_line(raw: &str, escape_braces: bool) -> Option<ParsedLine> {
         return None;
     }
 
-    let (whitelist, rest) = match trimmed.strip_prefix('!') {
-        Some(r) => (true, r),
-        None => (false, trimmed),
-    };
+    let (whitelist, rest) = trimmed
+        .strip_prefix('!')
+        .map_or((false, trimmed), |r| (true, r));
     if rest.is_empty() {
         return None;
     }

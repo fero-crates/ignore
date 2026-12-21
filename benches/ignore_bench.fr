@@ -189,7 +189,10 @@ fn gitignore_match_2000_paths(b: &mut Bencher) {
     b.iter(|| {
         let mut ignored: usize = 0;
         for p in paths.iter() {
-            if gi.matched_path_or_any_parents(black_box(p.as_path()), false).is_ignore() {
+            if gi
+                .matched_path_or_any_parents(black_box(p.as_path()), false)
+                .is_ignore()
+            {
                 ignored += 1;
             }
         }
