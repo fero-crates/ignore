@@ -268,9 +268,8 @@ impl GitignoreBuilder {
         line: &str,
         line_number: usize,
     ) -> Result<(), Error> {
-        let parsed = match parse_gitignore_line(line, self.escape_braces) {
-            Some(p) => p,
-            None => return Ok(()),
+        let Some(parsed) = parse_gitignore_line(line, self.escape_braces) else {
+            return Ok(());
         };
         let opts = GlobOptions {
             case_insensitive: self.case_insensitive,

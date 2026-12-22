@@ -1,6 +1,6 @@
 [package]
 name = "ignore"
-version = "0.1.1"
+version = "0.1.2"
 description = "Fast, .gitignore-aware single-threaded and parallel directory walker"
 license = "MIT"
 repository = "https://github.com/fero-crates/ignore"
@@ -9,5 +9,5 @@ categories = ["filesystem", "text-processing"]
 keywords = ["gitignore", "ignore", "walk", "walkdir", "directory"]
 
 [dependencies]
-glob = "0.1"
-dirs = "0.1"
+glob = "0.1.1"
+dirs = "0.1.2"
