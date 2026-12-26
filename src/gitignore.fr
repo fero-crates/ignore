@@ -173,7 +173,6 @@ impl Rule {
 pub struct GitignoreBuilder {
     root: PathBuf,
     case_insensitive: bool,
-    escape_braces: bool,
     globs: Vec<Glob>,
     rules: Vec<Rule>,
     next_line: usize,
@@ -189,16 +188,10 @@ impl GitignoreBuilder {
         GitignoreBuilder {
             root: root.as_ref().to_path_buf(),
             case_insensitive: false,
-            escape_braces: true,
             globs: Vec::new(),
             rules: Vec::new(),
             next_line: 0,
         }
-    }
-
-    pub(crate) fn escape_braces(&mut self, yes: bool) -> &mut GitignoreBuilder {
-        self.escape_braces = yes;
-        self
     }
 
     /// Configures whether pattern matching is case-insensitive.
@@ -262,13 +255,66 @@ impl GitignoreBuilder {
         Ok(self)
     }
 
+    /// Parses and adds a programmatic override pattern without gitignore
+    /// comment handling, trailing-space stripping, or brace escaping.
+    pub(crate) fn add_override(&mut self, glob: &str) -> Result<(), Error> {
+        if glob.is_empty() {
+            return Ok(());
+        }
+        let (whitelist, rest) = glob.strip_prefix('!').map_or((true, glob), |r| (false, r));
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let (only_dir, rest) = if rest.ends_with('/') {
+            (true, rest.trim_end_matches('/'))
+        } else {
+            (false, rest)
+        };
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let anchored = rest.contains('/');
+        let stripped = if rest.starts_with('/') {
+            rest.trim_start_matches('/')
+        } else {
+            rest
+        };
+        if stripped.is_empty() {
+            return Ok(());
+        }
+        let glob_pattern = if anchored || stripped == "**" {
+            String::from(stripped)
+        } else {
+            let mut out = String::with_capacity(stripped.len() + 3);
+            out.push_str("**/");
+            out.push_str(stripped);
+            out
+        };
+        let opts = GlobOptions {
+            case_insensitive: self.case_insensitive,
+            literal_separator: true,
+            backslash_escape: true,
+        };
+        let compiled = Glob::with_options(glob_pattern.as_str(), opts).map_err(Error::from_glob)?;
+        self.next_line += 1;
+        self.globs.push(compiled);
+        self.rules.push(Rule {
+            from: None,
+            original: String::from(glob),
+            line_number: self.next_line,
+            whitelist,
+            only_dir,
+        });
+        Ok(())
+    }
+
     fn add_line_with_number(
         &mut self,
         from: Option<PathBuf>,
         line: &str,
         line_number: usize,
     ) -> Result<(), Error> {
-        let Some(parsed) = parse_gitignore_line(line, self.escape_braces) else {
+        let Some(parsed) = parse_gitignore_line(line) else {
             return Ok(());
         };
         let opts = GlobOptions {
@@ -516,14 +562,25 @@ impl Gitignore {
     }
 
     fn relative_normalized<'a>(&self, path: &'a Path) -> Option<Cow<'a, [u8]>> {
-        let rel: &Path = if self.root.as_os_str().is_empty() || self.root.as_os_str() == "." {
-            path
+        let mut root = self.root.as_path();
+        while let Ok(stripped) = root.strip_prefix(".") {
+            root = stripped;
+        }
+        let mut clean_path = path;
+        while let Ok(stripped) = clean_path.strip_prefix(".") {
+            clean_path = stripped;
+        }
+        let rel: &Path = if root.as_os_str().is_empty() {
+            clean_path
         } else {
-            match path.strip_prefix(&self.root) {
+            match clean_path.strip_prefix(root) {
                 Ok(stripped) => stripped,
                 Err(_) => {
-                    if !path.is_absolute() && !path.has_root() {
-                        path
+                    if (root.is_absolute() || root.has_root())
+                        && !clean_path.is_absolute()
+                        && !clean_path.has_root()
+                    {
+                        clean_path
                     } else {
                         return None;
                     }
@@ -540,7 +597,7 @@ struct ParsedLine {
     only_dir: bool,
 }
 
-fn parse_gitignore_line(raw: &str, escape_braces: bool) -> Option<ParsedLine> {
+fn parse_gitignore_line(raw: &str) -> Option<ParsedLine> {
     let line = raw.strip_suffix('\r').unwrap_or(raw);
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -577,11 +634,7 @@ fn parse_gitignore_line(raw: &str, escape_braces: bool) -> Option<ParsedLine> {
         return None;
     }
 
-    let escaped = if escape_braces {
-        escape_braces_for_glob(stripped)
-    } else {
-        String::from(stripped)
-    };
+    let escaped = escape_braces_for_glob(stripped);
     let glob_pattern = if anchored || stripped == "**" {
         escaped
     } else {

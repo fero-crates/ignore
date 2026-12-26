@@ -1,35 +1,4 @@
-//! Higher-precedence glob overrides (include/exclude filters).
-//!
-//! Unlike `.gitignore` rules, override patterns invert `!`:
-//! - A pattern **without** a leading `!` is a **whitelist (include)** rule (e.g. `*.fr`,
-//!   `src/**/*.{fr,rs}`).
-//! - A pattern **with** a leading `!` is an **ignore (exclude)** rule (e.g. `!*.log`, `!target/`).
-//!
-//! When one or more whitelist rules are present, any non-directory file that
-//! does not match a whitelist rule is ignored, while directories continue to be
-//! traversed unless explicitly excluded with `!dir/`.
-//!
-//! Overrides take precedence over hidden-file filtering and all `.ignore` /
-//! `.gitignore` files.
-//!
-//! # Examples
-//!
-//! ```
-//! use std::path::Path;
-//!
-//! use ignore::overrides::OverrideBuilder;
-//!
-//! let mut builder = OverrideBuilder::new(Path::new("/repo"));
-//! builder.add("*.fr").unwrap();
-//! builder.add("!generated.fr").unwrap();
-//! let ov = builder.build().unwrap();
-//!
-//! assert!(ov.matched(Path::new("/repo/src/main.fr"), false).is_whitelist());
-//! assert!(ov.matched(Path::new("/repo/src/generated.fr"), false).is_ignore());
-//! assert!(ov.matched(Path::new("/repo/README.md"), false).is_ignore());
-//! // Directories remain traversable so nested `.fr` files can be found.
-//! assert!(ov.matched(Path::new("/repo/src"), true).is_none());
-//! ```
+// Higher-precedence glob overrides (include/exclude filters).
 
 use std::path::Path;
 
@@ -39,6 +8,37 @@ use crate::{
 };
 
 /// A builder for constructing an [`Override`] glob matcher.
+///
+/// Unlike `.gitignore` rules, override patterns invert `!`:
+/// - A pattern **without** a leading `!` is a **whitelist (include)** rule (e.g. `*.fr`,
+///   `src/**/*.{fr,rs}`).
+/// - A pattern **with** a leading `!` is an **ignore (exclude)** rule (e.g. `!*.log`, `!target/`).
+///
+/// When one or more whitelist rules are present, any non-directory file that
+/// does not match a whitelist rule is ignored, while directories continue to be
+/// traversed unless explicitly excluded with `!dir/`.
+///
+/// Overrides take precedence over hidden-file filtering and all `.ignore` /
+/// `.gitignore` files.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+///
+/// use ignore::OverrideBuilder;
+///
+/// let mut builder = OverrideBuilder::new(Path::new("/repo"));
+/// builder.add("*.fr").unwrap();
+/// builder.add("!generated.fr").unwrap();
+/// let ov = builder.build().unwrap();
+///
+/// assert!(ov.matched(Path::new("/repo/src/main.fr"), false).is_whitelist());
+/// assert!(ov.matched(Path::new("/repo/src/generated.fr"), false).is_ignore());
+/// assert!(ov.matched(Path::new("/repo/README.md"), false).is_ignore());
+/// // Directories remain traversable so nested `.fr` files can be found.
+/// assert!(ov.matched(Path::new("/repo/src"), true).is_none());
+/// ```
 #[derive(Clone, Debug)]
 pub struct OverrideBuilder {
     builder: GitignoreBuilder,
@@ -47,9 +47,9 @@ pub struct OverrideBuilder {
 impl OverrideBuilder {
     /// Creates a new `OverrideBuilder` rooted at `root`.
     pub fn new<P: AsRef<Path>>(root: P) -> OverrideBuilder {
-        let mut builder = GitignoreBuilder::new(root);
-        builder.escape_braces(false);
-        OverrideBuilder { builder }
+        OverrideBuilder {
+            builder: GitignoreBuilder::new(root),
+        }
     }
 
     /// Configures whether override glob matching is case-insensitive.
@@ -65,27 +65,9 @@ impl OverrideBuilder {
     /// - Patterns without a leading `!` are **include (whitelist)** globs.
     /// - Patterns with a leading `!` are **exclude (ignore)** globs.
     /// - Brace alternation such as `*.{fr,rs}` is supported.
+    /// - Trailing spaces and leading `#` characters are preserved verbatim.
     pub fn add(&mut self, glob: &str) -> Result<&mut OverrideBuilder, Error> {
-        if glob.is_empty() {
-            return Ok(self);
-        }
-        // Override syntax is the inverse of gitignore:
-        //   "!pat"  -> gitignore ignore rule "pat" (escaping leading # or !)
-        //   "pat"   -> gitignore whitelist rule "!pat"
-        let mut translated = String::with_capacity(glob.len() + 2);
-        if let Some(rest) = glob.strip_prefix('!') {
-            if rest.is_empty() {
-                return Ok(self);
-            }
-            if rest.starts_with('#') || rest.starts_with('!') {
-                translated.push('\\');
-            }
-            translated.push_str(rest);
-        } else {
-            translated.push('!');
-            translated.push_str(glob);
-        }
-        self.builder.add_line(None, translated.as_str())?;
+        self.builder.add_override(glob)?;
         Ok(self)
     }
 

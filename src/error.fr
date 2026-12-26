@@ -129,4 +129,18 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::WithLineNumber { err, .. }
+            | Error::WithPath { err, .. }
+            | Error::WithDepth { err, .. } => Some(&**err),
+            Error::Io(err) => Some(err),
+            Error::Glob(err) => Some(err),
+            Error::Partial(errs) => errs
+                .first()
+                .map(|e| e as &(dyn std::error::Error + 'static)),
+            Error::Loop { .. } => None,
+        }
+    }
+}

@@ -769,3 +769,98 @@ fn walk_discovers_nested_git_repo_and_worktree_exclude() {
 fn gitignore_global_does_not_panic() {
     let (_gi, _err) = Gitignore::global();
 }
+
+#[test]
+fn gitignore_relative_root_excludes_sibling_paths() {
+    let mut b = GitignoreBuilder::new(Path::new("sub"));
+    b.add_line(None, "*.log").unwrap();
+    let gi = b.build().unwrap();
+
+    assert!(gi.matched(Path::new("sub/app.log"), false).is_ignore());
+    assert!(gi.matched(Path::new("./sub/app.log"), false).is_ignore());
+    assert!(gi.matched(Path::new("other/app.log"), false).is_none());
+    assert!(gi.matched(Path::new("app.log"), false).is_none());
+}
+
+#[test]
+fn override_builder_preserves_trailing_spaces() {
+    let mut ob = OverrideBuilder::new(Path::new("/repo"));
+    ob.add("foo ").unwrap();
+    let ov = ob.build().unwrap();
+
+    assert!(ov.matched(Path::new("/repo/foo "), false).is_whitelist());
+    assert!(ov.matched(Path::new("/repo/foo"), false).is_ignore());
+}
+
+#[test]
+fn error_source_exposes_wrapped_errors() {
+    use std::error::Error as StdError;
+
+    let mut b = GitignoreBuilder::new(Path::new("/repo"));
+    let err = b
+        .add_str(Some(PathBuf::from(".gitignore")), "[unclosed\n")
+        .expect("expected parse error");
+    // WithPath -> WithLineNumber -> Glob -> glob::Error
+    let line_err = err.source().expect("WithPath should expose source");
+    let glob_err = line_err
+        .source()
+        .expect("WithLineNumber should expose Glob source");
+    let inner = glob_err
+        .source()
+        .expect("Glob should expose underlying glob::Error");
+    assert!(inner.source().is_none());
+}
+
+#[test]
+fn walk_reports_malformed_gitignore_errors_while_continuing() {
+    let tmp = TempDir::new("bad_gitignore");
+    tmp.mkdir(".git");
+    tmp.write(".gitignore", "[unclosed\n*.log\n");
+    tmp.write("keep.fr", "ok");
+    tmp.write("drop.log", "ignored");
+
+    let mut wb = WalkBuilder::new(tmp.path());
+    wb.git_global(false);
+
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    let mut err_count = 0usize;
+    for res in wb.build() {
+        match res {
+            Ok(dent) => {
+                let rel = dent
+                    .path()
+                    .strip_prefix(tmp.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.insert(rel);
+            }
+            Err(_) => {
+                err_count += 1;
+            }
+        }
+    }
+
+    assert!(err_count >= 1, "expected malformed .gitignore error to be reported");
+    assert!(files.contains("keep.fr"));
+    assert!(!files.contains("drop.log"));
+}
+
+#[test]
+fn walk_dot_and_parent_dotdot_root_normalization() {
+    let tmp = TempDir::new("rel_norm");
+    tmp.mkdir(".git");
+    tmp.write(".gitignore", "*.parent_ignored\n");
+    tmp.write("a/keep.fr", "ok");
+    tmp.write("a/drop.parent_ignored", "no");
+    tmp.mkdir("b");
+
+    // Walk `tmp/b/../a` (unnormalized `..` component) and confirm parent
+    // `.gitignore` at `tmp` is discovered properly.
+    let unnorm = tmp.path().join("b").join("..").join("a");
+    let mut wb = WalkBuilder::new(&unnorm);
+    wb.git_global(false);
+    let got = collect_rel_walk(&wb, &unnorm);
+    assert!(got.contains("keep.fr"));
+    assert!(!got.contains("drop.parent_ignored"));
+}

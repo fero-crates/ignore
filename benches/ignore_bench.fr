@@ -110,6 +110,30 @@ fn walk_parallel_4_threads_2000_files(b: &mut Bencher) {
     });
 }
 
+struct LocalCounter<'a> {
+    local: usize,
+    total: &'a AtomicUsize,
+}
+
+impl<'a> LocalCounter<'a> {
+    fn inc(&mut self) {
+        self.local += 1;
+        if self.local == 64 {
+            self.total.fetch_add(self.local, Ordering::Relaxed);
+            self.local = 0;
+        }
+    }
+}
+
+impl<'a> Drop for LocalCounter<'a> {
+    fn drop(&mut self) {
+        if self.local > 0 {
+            self.total.fetch_add(self.local, Ordering::Relaxed);
+            self.local = 0;
+        }
+    }
+}
+
 #[bench]
 fn walk_parallel_auto_2000_files(b: &mut Bencher) {
     let tree = BenchTree::create();
@@ -119,15 +143,14 @@ fn walk_parallel_auto_2000_files(b: &mut Bencher) {
         let total = AtomicUsize::new(0);
         let total_ref = &total;
         wb.build_parallel().run(|| {
-            let mut local: usize = 0;
+            let mut counter = LocalCounter {
+                local: 0,
+                total: total_ref,
+            };
             move |res| {
                 if let Ok(entry) = res {
                     black_box(entry.path());
-                    local += 1;
-                    if local == 64 {
-                        total_ref.fetch_add(local, Ordering::Relaxed);
-                        local = 0;
-                    }
+                    counter.inc();
                 }
                 WalkState::Continue
             }

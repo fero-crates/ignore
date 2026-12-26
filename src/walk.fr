@@ -168,7 +168,10 @@ impl WalkBuilder {
     }
 
     /// Enables or disables skipping hidden files and directories (entries whose
-    /// names begin with `.`).
+    /// names begin with `.`, excluding `.` and `..`).
+    ///
+    /// Note that hidden-file detection uses Unix-style leading-dot names and
+    /// does not inspect Windows `FILE_ATTRIBUTE_HIDDEN`.
     ///
     /// Defaults to `true`.
     pub fn hidden(&mut self, yes: bool) -> &mut WalkBuilder {
@@ -349,6 +352,7 @@ struct DirJob {
     walk_root: PathBuf,
     matcher: Arc<MatcherNode>,
     ancestors: Arc<Vec<PathBuf>>,
+    pending_errors: Vec<Error>,
 }
 
 struct PendingEntry {
@@ -380,7 +384,7 @@ fn prepare_root(root: PathBuf, cfg: &WalkConfig) -> (Result<DirEntry, Error>, Op
 
     let is_dir = file_type.is_dir();
     let descend = if is_dir && can_descend(0, cfg.max_depth) {
-        let matcher = MatcherNode::for_root(root.as_path(), cfg);
+        let (matcher, pending_errors) = MatcherNode::for_root(root.as_path(), cfg);
         let ancestors = if cfg.follow_links {
             match fs::canonicalize(&root) {
                 Ok(c) => Arc::new(vec![c]),
@@ -395,6 +399,7 @@ fn prepare_root(root: PathBuf, cfg: &WalkConfig) -> (Result<DirEntry, Error>, Op
             walk_root: root.clone(),
             matcher,
             ancestors,
+            pending_errors,
         })
     } else {
         None
@@ -417,7 +422,7 @@ struct RawEntry {
 }
 
 fn scan_directory(
-    job: &DirJob,
+    mut job: DirJob,
     cfg: &WalkConfig,
     match_buf: &mut Vec<usize>,
 ) -> Result<Vec<PendingEntry>, Error> {
@@ -434,6 +439,12 @@ fn scan_directory(
     let mut flags = DirFlags::default();
     let mut raw_entries: Vec<RawEntry> = Vec::new();
     let mut out: Vec<PendingEntry> = Vec::new();
+    for err in job.pending_errors.drain(..) {
+        out.push(PendingEntry {
+            result: Err(err.with_depth(job.depth)),
+            descend: None,
+        });
+    }
     let has_custom_names = !cfg.custom_ignore_filenames.is_empty();
 
     for item in rd {
@@ -476,7 +487,20 @@ fn scan_directory(
         });
     }
 
-    let dir_matcher = MatcherNode::extend_for_dir(&job.matcher, job.path.as_path(), flags, cfg);
+    let mut ignore_errs: Vec<Error> = Vec::new();
+    let dir_matcher = MatcherNode::extend_for_dir(
+        &job.matcher,
+        job.path.as_path(),
+        flags,
+        cfg,
+        &mut ignore_errs,
+    );
+    for err in ignore_errs {
+        out.push(PendingEntry {
+            result: Err(err.with_depth(child_depth)),
+            descend: None,
+        });
+    }
     let may_descend = can_descend(child_depth, cfg.max_depth);
 
     out.reserve(raw_entries.len());
@@ -560,6 +584,7 @@ fn scan_directory(
                             walk_root: job.walk_root.clone(),
                             matcher: Arc::clone(&dir_matcher),
                             ancestors: Arc::new(next_anc),
+                            pending_errors: Vec::new(),
                         });
                     }
                     Err(e) => {
@@ -579,6 +604,7 @@ fn scan_directory(
                     walk_root: job.walk_root.clone(),
                     matcher: Arc::clone(&dir_matcher),
                     ancestors: Arc::clone(&job.ancestors),
+                    pending_errors: Vec::new(),
                 });
             }
         }
@@ -632,7 +658,7 @@ impl Iterator for Walk {
                     }
                 }
                 Some(StackItem::PendingDir(job)) => {
-                    match scan_directory(&job, self.cfg.as_ref(), &mut self.match_buf) {
+                    match scan_directory(job, self.cfg.as_ref(), &mut self.match_buf) {
                         Ok(mut entries) => {
                             if !entries.is_empty() {
                                 entries.reverse();
@@ -779,7 +805,7 @@ where
                     }
                 }
             }
-            WorkItem::Dir(job) => match scan_directory(&job, shared.cfg.as_ref(), &mut match_buf) {
+            WorkItem::Dir(job) => match scan_directory(job, shared.cfg.as_ref(), &mut match_buf) {
                 Ok(entries) => {
                     for entry in entries {
                         if shared.quit_flag.load(Ordering::Relaxed) {
@@ -904,12 +930,12 @@ impl WalkParallel {
             return;
         }
 
-        let mut visitors: Vec<V> = Vec::with_capacity(num_threads);
-        for _ in 0..num_threads {
+        let mut visitors: Vec<V> = Vec::with_capacity(num_threads - 1);
+        for _ in 0..(num_threads - 1) {
             visitors.push(mkf());
         }
 
-        let main_visitor = visitors.pop().unwrap();
+        let main_visitor = mkf();
         let shared_ref = &shared;
 
         thread::scope(|s| {

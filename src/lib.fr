@@ -73,7 +73,7 @@
 mod error;
 pub mod gitignore;
 mod matcher;
-pub mod overrides;
+mod overrides;
 mod walk;
 
 pub use crate::{

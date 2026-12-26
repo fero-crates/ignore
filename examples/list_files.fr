@@ -1,0 +1,80 @@
+//! Minimal `fd`-style parallel file lister using `WalkBuilder`,
+//! `OverrideBuilder`, and `WalkParallel::run` with per-worker buffers.
+//!
+//! Run with:
+//! ```sh
+//! fero run --example list_files -- .
+//! fero run --example list_files -- src "*.fr"
+//! ```
+
+use std::{env, mem, path::PathBuf, sync::Mutex};
+
+use ignore::{OverrideBuilder, WalkBuilder, WalkState};
+
+struct WorkerBuf<'a> {
+    local: Vec<PathBuf>,
+    out: &'a Mutex<Vec<PathBuf>>,
+}
+
+impl<'a> WorkerBuf<'a> {
+    fn push(&mut self, path: PathBuf) {
+        self.local.push(path);
+        if self.local.len() >= 128 {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.local.is_empty() {
+            let mut batch = mem::take(&mut self.local);
+            let mut guard = self.out.lock().unwrap_or_else(|e| e.into_inner());
+            guard.append(&mut batch);
+        }
+    }
+}
+
+impl<'a> Drop for WorkerBuf<'a> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+fn main() {
+    let mut args = env::args().skip(1);
+    let root = args
+        .next()
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let glob_filter = args.next();
+
+    let mut wb = WalkBuilder::new(&root);
+    if let Some(pattern) = glob_filter {
+        let mut ob = OverrideBuilder::new(&root);
+        ob.add(pattern.as_str()).expect("invalid override glob");
+        wb.overrides(ob.build().expect("failed to build overrides"));
+    }
+
+    let results: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let results_ref = &results;
+
+    wb.build_parallel().run(|| {
+        let mut buf = WorkerBuf {
+            local: Vec::new(),
+            out: results_ref,
+        };
+        move |res| {
+            if let Ok(entry) = res {
+                if entry.file_type().map_or(false, |ft| ft.is_file()) {
+                    buf.push(entry.into_path());
+                }
+            }
+            WalkState::Continue
+        }
+    });
+
+    let mut files = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    files.sort();
+    for path in files.iter() {
+        println!("{}", path.display());
+    }
+    println!("--- {} files ---", files.len());
+}
