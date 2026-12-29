@@ -245,7 +245,8 @@ impl WalkBuilder {
     /// Controls whether symbolic links are followed during traversal.
     ///
     /// When enabled, directory loops are detected via canonical ancestor
-    /// tracking and reported as [`Error::Loop`]. Defaults to `false`.
+    /// tracking and reported as [`Error::Loop`]. Defaults to `false`. A walk
+    /// root that is a link to a directory is entered in any case.
     pub fn follow_links(&mut self, yes: bool) -> &mut WalkBuilder {
         self.follow_links = yes;
         self
@@ -382,7 +383,10 @@ fn prepare_root(root: PathBuf, cfg: &WalkConfig) -> (Result<DirEntry, Error>, Op
         }
     };
 
-    let is_dir = file_type.is_dir();
+    // A link that the caller names as a root is walked even without `follow_links`; its entry
+    // still says that it is a link.
+    let is_dir =
+        file_type.is_dir() || (is_symlink && fs::metadata(&root).is_ok_and(|m| m.is_dir()));
     let descend = if is_dir && can_descend(0, cfg.max_depth) {
         let (matcher, pending_errors) = MatcherNode::for_root(root.as_path(), cfg);
         let ancestors = if cfg.follow_links {
@@ -543,7 +547,6 @@ fn scan_directory(
             raw.path.as_path(),
             raw.file_name.as_os_str(),
             is_dir,
-            child_depth,
             job.walk_root.as_path(),
             match_buf,
         ) {
