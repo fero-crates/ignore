@@ -76,6 +76,9 @@ pub(crate) struct MatcherNode {
     git_root: Option<PathBuf>,
     abs_cwd: Option<PathBuf>,
     needs_abs: bool,
+    /// Entering the directory of this node starts a git repository. The git rules of the nodes
+    /// above belong to another one.
+    starts_repo: bool,
     custom: Vec<Gitignore>,
     dot_ignore: Option<Gitignore>,
     gitignore: Option<Gitignore>,
@@ -110,6 +113,7 @@ impl MatcherNode {
                     git_root: Some(root.to_path_buf()),
                     abs_cwd,
                     needs_abs: false,
+                    starts_repo: false,
                     custom: Vec::new(),
                     dot_ignore: None,
                     gitignore: None,
@@ -127,6 +131,7 @@ impl MatcherNode {
                     git_root: None,
                     abs_cwd,
                     needs_abs: false,
+                    starts_repo: false,
                     custom: Vec::new(),
                     dot_ignore: None,
                     gitignore: None,
@@ -160,6 +165,7 @@ impl MatcherNode {
             git_root: found_git_root.clone(),
             abs_cwd: abs_cwd.clone(),
             needs_abs: false,
+            starts_repo: false,
             custom: Vec::new(),
             dot_ignore: None,
             gitignore: None,
@@ -205,6 +211,7 @@ impl MatcherNode {
                     git_root: found_git_root.clone(),
                     abs_cwd: abs_cwd.clone(),
                     needs_abs: is_relative,
+                    starts_repo: is_git_root_dir,
                     custom,
                     dot_ignore,
                     gitignore,
@@ -266,7 +273,7 @@ impl MatcherNode {
             && dot_ignore.is_none()
             && gitignore.is_none()
             && git_exclude.is_none()
-            && in_git_repo == parent.in_git_repo
+            && !entering_git
         {
             return Arc::clone(parent);
         }
@@ -283,6 +290,7 @@ impl MatcherNode {
             git_root,
             abs_cwd: parent.abs_cwd.clone(),
             needs_abs: false,
+            starts_repo: entering_git,
             custom,
             dot_ignore,
             gitignore,
@@ -290,7 +298,7 @@ impl MatcherNode {
         })
     }
 
-    /// Returns `true` if the candidate entry should be excluded according to
+    /// Returns `true` if the candidate entry (never a walk root) should be excluded according to
     /// overrides, hidden-file filtering, local/parent ignore files,
     /// `.git/info/exclude`, and global gitignore rules.
     pub(crate) fn is_ignored(
@@ -299,14 +307,9 @@ impl MatcherNode {
         path: &Path,
         file_name: &OsStr,
         is_dir: bool,
-        depth: usize,
         walk_root: &Path,
         buf: &mut Vec<usize>,
     ) -> bool {
-        if depth == 0 {
-            return false;
-        }
-
         // 1. Overrides (highest precedence)
         if !cfg.overrides.is_empty() {
             match cfg.overrides.matched_with_buf(path, is_dir, buf) {
@@ -323,6 +326,7 @@ impl MatcherNode {
 
         // 3. Directory-local and parent ignore chain (deepest wins)
         let use_git = !cfg.require_git || self.in_git_repo;
+        let mut same_repo = true;
         let mut abs_path_cache: Option<PathBuf> = None;
 
         let mut cur: Option<&MatcherNode> = Some(self);
@@ -364,7 +368,7 @@ impl MatcherNode {
             }
 
             // 3c. `.gitignore`
-            if cfg.git_ignore && use_git {
+            if cfg.git_ignore && use_git && same_repo {
                 if let Some(gi) = &node.gitignore {
                     match gi.matched_with_buf(candidate, is_dir, buf) {
                         Match::Ignore(_) => return true,
@@ -375,7 +379,7 @@ impl MatcherNode {
             }
 
             // 3d. `.git/info/exclude` (lower precedence than `.gitignore`)
-            if cfg.git_exclude && use_git {
+            if cfg.git_exclude && use_git && same_repo {
                 if let Some(ex) = &node.git_exclude {
                     match ex.matched_with_buf(candidate, is_dir, buf) {
                         Match::Ignore(_) => return true,
@@ -385,6 +389,7 @@ impl MatcherNode {
                 }
             }
 
+            same_repo &= !node.starts_repo;
             cur = match &node.parent {
                 Some(p) => Some(p.as_ref()),
                 None => None,
@@ -393,6 +398,11 @@ impl MatcherNode {
 
         // 4. Global gitignore (lowest precedence)
         if cfg.git_global && use_git && !cfg.global_gitignore.is_empty() {
+            if let (Some(gr), Some(cwd), None) = (&self.git_root, &self.abs_cwd, &abs_path_cache) {
+                if gr.is_absolute() && path.is_relative() {
+                    abs_path_cache = Some(normalize_lexical(&cwd.join(path)));
+                }
+            }
             let rel: &Path = match &self.git_root {
                 Some(gr) => match path.strip_prefix(gr) {
                     Ok(r) => r,
@@ -479,4 +489,53 @@ fn load_git_exclude(repo_root: &Path, errs: &mut Vec<Error>) -> Option<Gitignore
     };
 
     load_ignore_file(repo_root, exclude_path.as_path(), errs)
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod tests {
+    use super::*;
+
+    // The global gitignore is relative to the repository, also for a relative walk root below it.
+    #[test]
+    fn global_gitignore_is_anchored_at_the_repository() {
+        let repo = env::temp_dir().join(format!("fero_ignore_global_{}", std::process::id()));
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("a/b")).unwrap();
+        let mut global = GitignoreBuilder::new("");
+        global.add_line(None, "/b").unwrap();
+        let cfg = WalkConfig {
+            hidden: false,
+            parents: true,
+            git_ignore: true,
+            git_exclude: true,
+            git_global: true,
+            ignore: true,
+            require_git: true,
+            max_depth: None,
+            follow_links: false,
+            threads: 1,
+            custom_ignore_filenames: Vec::new(),
+            overrides: Override::empty(),
+            global_gitignore: global.build().unwrap(),
+        };
+        let mut relative = PathBuf::new();
+        for _ in env::current_dir().unwrap().components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(repo.strip_prefix("/").unwrap());
+
+        let ignored = |root: &Path| {
+            let (node, _) = MatcherNode::for_root(root, &cfg);
+            let path = root.join("b");
+            node.is_ignored(&cfg, &path, OsStr::new("b"), true, root, &mut Vec::new())
+        };
+        let got = [
+            ignored(&repo),
+            ignored(&relative),
+            ignored(&repo.join("a")),
+            ignored(&relative.join("a")),
+        ];
+        fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(got, [true, true, false, false]);
+    }
 }

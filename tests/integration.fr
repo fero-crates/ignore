@@ -864,3 +864,101 @@ fn walk_dot_and_parent_dotdot_root_normalization() {
     assert!(got.contains("keep.fr"));
     assert!(!got.contains("drop.parent_ignored"));
 }
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn walk_root_that_is_a_link_is_entered() {
+    let tmp = TempDir::new("linked_root");
+    tmp.write("real/sub/keep", "ok");
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(tmp.path().join("real"), &link).unwrap();
+    // Links below the root are still not followed.
+    std::os::unix::fs::symlink(tmp.path().join("real/sub"), tmp.path().join("real/l2")).unwrap();
+
+    let mut wb = WalkBuilder::new(&link);
+    wb.git_global(false);
+    let got = collect_rel_walk(&wb, &link);
+    let want = ["", "l2", "sub", "sub/keep"].map(String::from);
+    assert_eq!(got, BTreeSet::from(want));
+    assert_eq!(collect_rel_parallel(&wb, &link), got);
+
+    let root = wb.build().next().unwrap().unwrap();
+    assert!(root.path_is_symlink());
+    assert!(root.file_type().unwrap().is_symlink());
+}
+
+#[test]
+fn gitignore_with_bytes_that_are_not_utf8_keeps_its_rules() {
+    let tmp = TempDir::new("latin1");
+    let file = tmp.path().join(".gitignore");
+    fs::write(&file, b"\xEF\xBB\xBFbuild/\n*.log\n# caf\xE9\n*.tmp\n").unwrap();
+    let (gi, err) = Gitignore::new(&file);
+    assert!(err.is_none(), "{:?}", err);
+    assert_eq!(gi.len(), 3);
+
+    fs::write(&file, b"build/\ncaf\xE9\n*.log\n").unwrap();
+    let (gi, err) = Gitignore::new(&file);
+    assert_eq!(gi.len(), 2);
+    assert!(gi.matched(tmp.path().join("a.log"), false).is_ignore());
+    assert!(err.unwrap().to_string().contains("line 2"));
+}
+
+#[test]
+fn rules_of_an_outer_repository_end_at_a_nested_one() {
+    let tmp = TempDir::new("outer_rules");
+    tmp.mkdir(".git/info");
+    tmp.write(".git/info/exclude", "*.excl\n");
+    tmp.write(".gitignore", "*.log\n");
+    tmp.write(".ignore", "*.never\n");
+    tmp.write("a.log", "");
+    for sub in ["with", "without"] {
+        tmp.mkdir(&format!("{}/.git", sub));
+        for name in ["b.log", "b.excl", "b.never", "dir/c.log", "d.own"] {
+            tmp.write(&format!("{}/{}", sub, name), "");
+        }
+    }
+    tmp.write("with/.gitignore", "*.own\n");
+
+    let mut wb = WalkBuilder::new(tmp.path());
+    wb.git_global(false);
+    let got = collect_rel_walk(&wb, tmp.path());
+    let want = [
+        "",
+        "with",
+        "with/b.excl",
+        "with/b.log",
+        "with/dir",
+        "with/dir/c.log",
+        "without",
+        "without/b.excl",
+        "without/b.log",
+        "without/d.own",
+        "without/dir",
+        "without/dir/c.log",
+    ];
+    assert_eq!(got, BTreeSet::from(want.map(String::from)));
+    assert_eq!(collect_rel_parallel(&wb, tmp.path()), got);
+}
+
+#[test]
+fn gitignore_posix_classes() {
+    let mut b = GitignoreBuilder::new("");
+    for line in [
+        "f[[:digit:]]",
+        "g[![:alpha:]_]",
+        "h[[:punct:]x]",
+        "i[a[:nope:]]",
+    ] {
+        b.add_line(None, line).unwrap();
+    }
+    let gi = b.build().unwrap();
+    let hits = |names: &[&str]| -> Vec<bool> {
+        names
+            .iter()
+            .map(|n| gi.matched(n, false).is_ignore())
+            .collect()
+    };
+    assert_eq!(hits(&["f1", "fd", "f:", "f1]"]), [true, false, false, false]);
+    assert_eq!(hits(&["g1", "ga", "g_"]), [true, false, false]);
+    assert_eq!(hits(&["h!", "h]", "h-", "h~", "hx", "ha"]), [true, true, true, true, true, false]);
+}

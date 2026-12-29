@@ -39,7 +39,7 @@
 
 use std::{
     borrow::Cow,
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
 };
 
@@ -208,11 +208,11 @@ impl GitignoreBuilder {
     /// line-level parse errors are returned in the optional [`Error`].
     pub fn add<P: AsRef<Path>>(&mut self, path: P) -> Option<Error> {
         let p = path.as_ref();
-        let contents = match fs::read_to_string(p) {
-            Ok(s) => s,
+        let contents = match fs::read(p) {
+            Ok(b) => b,
             Err(e) => return Some(Error::from_io(e).with_path(p.to_path_buf())),
         };
-        self.add_str(Some(p.to_path_buf()), contents.as_str())
+        self.add_bytes(Some(p.to_path_buf()), &contents)
     }
 
     /// Parses all lines from `contents` as gitignore rules.
@@ -220,16 +220,27 @@ impl GitignoreBuilder {
     /// Valid lines are added even if some lines fail to parse; any errors are
     /// returned in the optional [`Error`].
     pub fn add_str(&mut self, from: Option<PathBuf>, contents: &str) -> Option<Error> {
+        self.add_bytes(from, contents.as_bytes())
+    }
+
+    /// A rule that is not UTF-8 is an error of its line only; a comment may be in any encoding.
+    fn add_bytes(&mut self, from: Option<PathBuf>, contents: &[u8]) -> Option<Error> {
+        let contents = contents.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(contents);
         let mut errs: Vec<Error> = Vec::new();
         let mut line_num: usize = 0;
-        for raw_line in contents.split('\n') {
+        for raw_line in contents.split(|&b| b == b'\n') {
             line_num += 1;
-            let line = if line_num == 1 {
-                raw_line.strip_prefix('\u{FEFF}').unwrap_or(raw_line)
-            } else {
-                raw_line
+            if raw_line.first() == Some(&b'#') {
+                continue;
+            }
+            let added = match std::str::from_utf8(raw_line) {
+                Ok(line) => self.add_line_with_number(from.clone(), line, line_num),
+                Err(e) => Err(Error::from_io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    e,
+                ))),
             };
-            if let Err(err) = self.add_line_with_number(from.clone(), line, line_num) {
+            if let Err(err) = added {
                 let err = err.with_line_number(line_num);
                 let err = match &from {
                     Some(p) => err.with_path(p.clone()),
@@ -669,8 +680,29 @@ fn trim_trailing_unescaped_spaces(s: &str) -> &str {
     &s[..end]
 }
 
+/// The members of a POSIX class such as `[:digit:]`, written for the inside of `[...]`. None
+/// starts with `!`, which would negate the class.
+fn posix_class(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "alnum" => "a-zA-Z0-9",
+        "alpha" => "a-zA-Z",
+        "blank" => " \t",
+        "cntrl" => "\x01-\x1F\x7F",
+        "digit" => "0-9",
+        "graph" => "\"-~!",
+        "lower" => "a-z",
+        "print" => " -~",
+        "punct" => ":-@[-`{-~\"-/!",
+        "space" => " \t\n\r",
+        "upper" => "A-Z",
+        "xdigit" => "0-9a-fA-F",
+        _ => return None,
+    })
+}
+
 /// Escapes unescaped `{` and `}` characters outside `[...]` character classes
-/// so `glob::Glob` treats them as literal characters per `gitignore(5)`.
+/// so `glob::Glob` treats them as literal characters per `gitignore(5)`, and writes out POSIX
+/// classes.
 fn escape_braces_for_glob(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len() + 4);
     let mut chars = pattern.chars().peekable();
@@ -694,6 +726,23 @@ fn escape_braces_for_glob(pattern: &str) -> String {
                         out.push(neg);
                     }
                 }
+            }
+        } else if in_class && c == '[' && chars.peek() == Some(&':') {
+            class_first = false;
+            let name: String = chars
+                .clone()
+                .skip(1)
+                .take_while(|c| c.is_ascii_lowercase())
+                .collect();
+            let closed = chars.clone().skip(1 + name.len()).take(2).eq([':', ']']);
+            match posix_class(&name) {
+                Some(members) if closed => {
+                    out.push_str(members);
+                    for _ in 0..name.len() + 3 {
+                        chars.next();
+                    }
+                }
+                _ => out.push('['),
             }
         } else if in_class && c == ']' && !class_first {
             in_class = false;
